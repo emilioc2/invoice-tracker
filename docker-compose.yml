@@ -64,6 +64,9 @@ services:
       ASPNETCORE_ENVIRONMENT: Development
       ConnectionStrings__DefaultConnection: "Host=postgres;Port=5432;Database=invoicetracker;Username=invoicetracker;Password=invoicetracker"
       Kafka__BootstrapServers: "kafka:29092"
+      # Real Resend key comes from the host shell (or a gitignored /.env), never from this file.
+      # Empty falls back to NoOpEmailSender, which only logs.
+      Resend__ApiKey: ${RESEND_API_KEY:-}
     ports:
       - "5100:5100"
     depends_on:
