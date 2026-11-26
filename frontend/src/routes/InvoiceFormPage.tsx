@@ -85,11 +85,15 @@ export function InvoiceFormPage() {
     defaultValues: EMPTY_DEFAULTS,
   });
   const selectedClientId = useWatch({ control: form.control, name: "clientId" });
+  // Read during render so RHF's formState proxy subscribes to it.
+  const { isDirty } = form.formState;
+  const [hasAttemptedSave, setHasAttemptedSave] = useState(false);
 
   // The invoice loads asynchronously in edit mode, so the form is reset once it arrives rather
-  // than relying on `defaultValues`, which only applies at mount.
+  // than relying on `defaultValues`, which only applies at mount. Once the user has typed
+  // something or tried to save, a refetched invoice (e.g. after a 409) must not overwrite the form.
   useEffect(() => {
-    if (isEditMode && invoice) {
+    if (isEditMode && invoice && !isDirty && !hasAttemptedSave) {
       form.reset({
         clientId: invoice.clientId,
         dueDate: invoice.dueDate.slice(0, 10),
@@ -106,7 +110,7 @@ export function InvoiceFormPage() {
         })),
       });
     }
-  }, [isEditMode, invoice, form]);
+  }, [isEditMode, invoice, isDirty, hasAttemptedSave, form]);
 
   // Create mode only: pre-fills `paymentDetails` with the business's current default once it
   // loads, as a starting point the user can edit/clear before submitting — the backend snapshots
@@ -138,7 +142,9 @@ export function InvoiceFormPage() {
     );
   }
 
-  if (isEditMode && (invoiceError || !invoice)) {
+  // Only when there's nothing to show: a failed background refetch (e.g. after a 409) must not
+  // replace the form and what the user typed.
+  if (isEditMode && !invoice) {
     return <p className="text-sm text-destructive">Something went wrong loading this invoice.</p>;
   }
 
@@ -148,11 +154,19 @@ export function InvoiceFormPage() {
     return (
       <div className="space-y-4">
         <h1 className="text-2xl font-semibold">{invoice.invoiceNumber}</h1>
+        {/* Set when a save failed and the refetch shows the invoice has left Draft. */}
+        {formError && (
+          <Alert variant="destructive">
+            <AlertTitle>Your changes were not saved</AlertTitle>
+            <AlertDescription>{formError}</AlertDescription>
+          </Alert>
+        )}
         <Alert>
           <AlertTitle>This invoice can no longer be edited</AlertTitle>
           <AlertDescription>
-            This invoice has already been sent and can no longer be edited — cancel and create a
-            new one instead.
+            {formError
+              ? "This invoice is no longer a draft."
+              : "This invoice has already been sent and can no longer be edited — cancel and create a new one instead."}
           </AlertDescription>
         </Alert>
         <Button
@@ -167,6 +181,7 @@ export function InvoiceFormPage() {
   }
 
   const handleSubmit = async (values: InvoiceFormValues) => {
+    setHasAttemptedSave(true);
     setFormError(null);
     setIsSubmitting(true);
     try {
@@ -216,7 +231,9 @@ export function InvoiceFormPage() {
             <Label htmlFor="invoice-client">Client</Label>
             <Select
               value={selectedClientId}
-              onValueChange={(next) => form.setValue("clientId", next, { shouldValidate: true })}
+              onValueChange={(next) =>
+                form.setValue("clientId", next, { shouldDirty: true, shouldValidate: true })
+              }
               disabled={isClientsError}
             >
               <SelectTrigger

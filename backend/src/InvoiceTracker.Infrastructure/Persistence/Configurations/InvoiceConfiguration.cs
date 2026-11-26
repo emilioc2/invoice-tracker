@@ -12,6 +12,11 @@ public class InvoiceConfiguration : IEntityTypeConfiguration<Invoice>
 
         builder.HasKey(i => i.Id);
 
+        // Optimistic concurrency (see architecture.md): Npgsql maps a uint row version to
+        // PostgreSQL's xmin system column, so no data column exists for it. A shadow property keeps
+        // the token out of the Domain entity.
+        builder.Property<uint>("Version").IsRowVersion();
+
         builder.Property(i => i.InvoiceNumber)
             .IsRequired()
             .HasMaxLength(20);

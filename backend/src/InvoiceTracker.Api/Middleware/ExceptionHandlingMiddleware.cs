@@ -1,6 +1,8 @@
 using System.Net;
 using System.Text.Json;
 using InvoiceTracker.Application.Common.Exceptions;
+using InvoiceTracker.Domain.Entities;
+using Microsoft.EntityFrameworkCore;
 
 namespace InvoiceTracker.Api.Middleware;
 
@@ -62,6 +64,16 @@ public class ExceptionHandlingMiddleware
             case ConflictException conflictException:
                 context.Response.StatusCode = (int)HttpStatusCode.Conflict;
                 payload = new { title = conflictException.Message };
+                break;
+
+            // A lost optimistic-concurrency race on an invoice (see architecture.md's "Optimistic
+            // concurrency on Invoice"). Line items are included because a competing update may have
+            // already deleted the rows this one tried to replace. Limited to invoice entries so the
+            // message is never shown for some other entity.
+            case DbUpdateConcurrencyException concurrencyException
+                when concurrencyException.Entries.Any(e => e.Entity is Invoice or InvoiceLineItem):
+                context.Response.StatusCode = (int)HttpStatusCode.Conflict;
+                payload = new { title = "This invoice was changed by someone else. Review it and try again." };
                 break;
 
             case BadRequestException badRequestException:

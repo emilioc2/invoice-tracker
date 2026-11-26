@@ -27,6 +27,7 @@ These are authoritative. If this file conflicts with them, they win; update this
 - **Edit lock:** invoices are editable only while `Draft`. `IssueDate` is set when sent and never edited.
 - **Soft delete:** never hard-delete. Invoices use `ArchivedAt`; clients use `Status = Removed`.
 - **Users:** the Owner (shown as "Admin" in the UI) can deactivate and reactivate Staff memberships, never their own. One Owner per business.
+- **Concurrency:** `Invoice` uses Postgres `xmin` as a shadow concurrency token; a losing write returns `409` and the UI refetches. The scanner retries a conflicting pass up to 3 times. Open question: after a `409`, saving the edit form again overwrites the other change.
 - **Outbox:** never publish to Kafka in the method that changes business data; write an `OutboxMessage` in the same transaction.
 - **Reminder idempotency:** write the `Notification` as `Pending` before sending, then `Sent`/`Failed`. Skip events already `Sent`. Send nothing if the invoice is archived or no longer `Overdue`.
 - **Invoice numbers:** per business (`INV-0001`), from a locked `BusinessInvoiceCounter` row.
@@ -65,11 +66,10 @@ One roadmap step at a time, in this order. Don't bundle steps.
 
 ## Roadmap (agreed with the owner)
 
-Done: cancel Overdue invoices; no reminder for cancelled, paid or archived invoices; Overdue only after the due date passes.
+Done: cancel Overdue invoices; no reminder for cancelled, paid or archived invoices; Overdue only after the due date passes; concurrency control on `Invoice` (step 3).
 
 Next, in order (numbers match the full plan):
 
-3. **Concurrency on `Invoice`:** Postgres `xmin` token, `409` on conflict. Today the scanner can overwrite a just-recorded `Paid` with `Overdue`.
 4. **Reminder retry:** a `Failed` send is likely never redelivered by Kafka (from code reading, not reproduced), despite what the docs say. Make the consumer ingest only, add a dispatcher with backoff, use a Resend `Idempotency-Key`.
 5. **Multiple instances:** scanner and relay claim rows with `FOR UPDATE SKIP LOCKED`; create the topic with several partitions; share Data Protection keys; handle forwarded headers for rate limiting.
 6. **Account lockout:** login currently skips Identity lockout.

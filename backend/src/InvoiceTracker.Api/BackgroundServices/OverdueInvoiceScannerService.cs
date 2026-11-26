@@ -22,6 +22,8 @@ public class OverdueInvoiceScannerService : BackgroundService
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
 
+    private const int MaxConflictRetries = 3;
+
     private readonly IServiceScopeFactory _scopeFactory;
     private readonly ILogger<OverdueInvoiceScannerService> _logger;
     private readonly TimeSpan _interval;
@@ -65,7 +67,33 @@ public class OverdueInvoiceScannerService : BackgroundService
         }
     }
 
+    /// <summary>
+    /// One scheduled pass. If an invoice changed between the pass reading and saving it, the whole
+    /// attempt rolls back and is re-run from the query, a bounded number of times (see
+    /// architecture.md's "Concurrency conflicts").
+    /// </summary>
     private async Task ScanAsync(CancellationToken cancellationToken)
+    {
+        for (var retry = 0; retry <= MaxConflictRetries; retry++)
+        {
+            try
+            {
+                await ScanOnceAsync(cancellationToken);
+                return;
+            }
+            catch (DbUpdateConcurrencyException ex)
+            {
+                _logger.LogWarning(ex,
+                    "Overdue invoice scan hit a concurrent change (attempt {Attempt} of {MaxAttempts}).",
+                    retry + 1, MaxConflictRetries + 1);
+            }
+        }
+
+        _logger.LogWarning("Overdue invoice scan gave up after repeated conflicts; leaving the work to the next scheduled pass.");
+    }
+
+    // A fresh scope per attempt: no tracked entities or pending outbox rows survive a failed one.
+    private async Task ScanOnceAsync(CancellationToken cancellationToken)
     {
         using var scope = _scopeFactory.CreateScope();
         var dbContext = scope.ServiceProvider.GetRequiredService<IApplicationDbContext>();

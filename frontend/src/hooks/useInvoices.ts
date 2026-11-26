@@ -1,7 +1,20 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import * as invoicesApi from "@/api/invoicesApi";
 import type { InvoiceListParams } from "@/api/invoicesApi";
+import { isConflictError } from "@/lib/apiErrors";
 import type { InvoiceInput } from "@/types/invoice";
+
+// architecture.md's "Conflict (409) handling": a write that lost to a concurrent change refetches
+// the invoice (and the lists/dashboard it feeds) so the user reviews its current state. The
+// ["invoices"] prefix covers the detail query too. The request itself is never retried.
+function refetchOnConflict(queryClient: QueryClient) {
+  return (error: Error) => {
+    if (isConflictError(error)) {
+      queryClient.invalidateQueries({ queryKey: ["invoices"] });
+      queryClient.invalidateQueries({ queryKey: ["dashboard", "summary"] });
+    }
+  };
+}
 
 export function useInvoicesQuery(filters: InvoiceListParams) {
   return useQuery({
@@ -34,6 +47,7 @@ export function useUpdateInvoiceMutation(id: string) {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (input: InvoiceInput) => invoicesApi.update(id, input),
+    onError: refetchOnConflict(queryClient),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["invoices"] });
       queryClient.invalidateQueries({ queryKey: ["invoices", id] });
@@ -45,6 +59,7 @@ export function useSendInvoiceMutation() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (id: string) => invoicesApi.send(id),
+    onError: refetchOnConflict(queryClient),
     onSuccess: (_data, id) => {
       queryClient.invalidateQueries({ queryKey: ["invoices"] });
       queryClient.invalidateQueries({ queryKey: ["invoices", id] });
@@ -71,6 +86,7 @@ export function useMarkInvoicePaidMutation() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (id: string) => invoicesApi.markPaid(id),
+    onError: refetchOnConflict(queryClient),
     onSuccess: (_data, id) => {
       queryClient.invalidateQueries({ queryKey: ["invoices"] });
       queryClient.invalidateQueries({ queryKey: ["invoices", id] });
@@ -83,6 +99,7 @@ export function useCancelInvoiceMutation() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (id: string) => invoicesApi.cancel(id),
+    onError: refetchOnConflict(queryClient),
     onSuccess: (_data, id) => {
       queryClient.invalidateQueries({ queryKey: ["invoices"] });
       queryClient.invalidateQueries({ queryKey: ["invoices", id] });
@@ -95,6 +112,7 @@ export function useArchiveInvoiceMutation() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (id: string) => invoicesApi.archive(id),
+    onError: refetchOnConflict(queryClient),
     onSuccess: (_data, id) => {
       queryClient.invalidateQueries({ queryKey: ["invoices"] });
       queryClient.invalidateQueries({ queryKey: ["invoices", id] });

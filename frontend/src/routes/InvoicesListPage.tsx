@@ -20,6 +20,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { useArchiveInvoiceMutation, useInvoicesQuery } from "@/hooks/useInvoices";
+import { extractErrorTitle } from "@/lib/apiErrors";
 import { formatCurrency } from "@/lib/utils";
 import type { Invoice, InvoiceStatus } from "@/types/invoice";
 
@@ -37,6 +38,7 @@ export function InvoicesListPage() {
   const [filters, setFilters] = useState<InvoiceFiltersValue>({});
   const [pageNumber, setPageNumber] = useState(1);
   const [archiveTarget, setArchiveTarget] = useState<Invoice | null>(null);
+  const [archiveError, setArchiveError] = useState<string | null>(null);
   const [downloadingIds, setDownloadingIds] = useState<Set<string>>(new Set());
 
   // One-time seed from Dashboard navigation: a status card passes `initialStatus` via router
@@ -106,7 +108,13 @@ export function InvoicesListPage() {
         >
           {downloadingIds.has(invoice.id) ? "Downloading…" : "Download PDF"}
         </DropdownMenuItem>
-        <DropdownMenuItem variant="destructive" onSelect={() => setArchiveTarget(invoice)}>
+        <DropdownMenuItem
+          variant="destructive"
+          onSelect={() => {
+            setArchiveError(null);
+            setArchiveTarget(invoice);
+          }}
+        >
           Remove
         </DropdownMenuItem>
       </DropdownMenuContent>
@@ -192,6 +200,13 @@ export function InvoicesListPage() {
         </Alert>
       )}
 
+      {archiveError && (
+        <Alert variant="destructive">
+          <AlertTitle>Unable to remove invoice</AlertTitle>
+          <AlertDescription>{archiveError}</AlertDescription>
+        </Alert>
+      )}
+
       <DataTable
         columns={columns}
         rows={data?.items ?? []}
@@ -225,7 +240,11 @@ export function InvoicesListPage() {
         isConfirming={archiveMutation.isPending}
         onConfirm={async () => {
           if (!archiveTarget) return;
-          await archiveMutation.mutateAsync(archiveTarget.id);
+          try {
+            await archiveMutation.mutateAsync(archiveTarget.id);
+          } catch (error) {
+            setArchiveError(extractErrorTitle(error));
+          }
           setArchiveTarget(null);
         }}
       />

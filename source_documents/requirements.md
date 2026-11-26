@@ -39,6 +39,19 @@ Eternity Invoicing is a multi-tenant web application that allows businesses to m
 - While the current UTC date is the invoice's due date, the system shall not flag the invoice `Overdue`.
 - The invoice becomes eligible to be flagged from 00:00 UTC on the day after its due date.
 
+### Concurrent changes to an invoice
+
+Two writers (two users, or a user and the overdue background job) can read the same invoice and then both try to change it. A write based on a stale read must never overwrite a newer change. A read is **stale** when the invoice has changed since the system read it in order to make that write. Invoices use optimistic concurrency based on PostgreSQL's `xmin` system column; no data column is added. See `architecture.md`'s "Optimistic concurrency on `Invoice`".
+
+- If a write to an invoice is based on a stale read, then the system shall not overwrite the newer change.
+- If an update, send, mark-paid, cancel, or archive request loses such a conflict, then the system shall change nothing, including the invoice's line items.
+- If an update, send, mark-paid, cancel, or archive request loses such a conflict, then the system shall return `409 Conflict` with a human-readable `title` that tells the user the invoice was changed and to review it and retry.
+- If a send request loses such a conflict, then the system shall not send the invoice email.
+- If the overdue background job's save conflicts, then the system shall commit nothing from that pass: no status changes and no outbox rows.
+- When the overdue background job's save conflicts, the system shall re-read the eligible invoices and retry with their fresh state, up to a bounded number of retries.
+- If every retry conflicts, then the system shall leave the work to the next scheduled pass.
+- When the frontend receives `409` from an invoice action or edit, the system shall show the returned message and refetch the invoice.
+
 ### Permissions
 Role is now a property of a `UserBusinessMembership`, not of a person's identity — the same identity can be Owner of one business and Staff of another, each independently.
 - **Owner**: full CRUD on clients/invoices in that business + can create, deactivate, and reactivate other memberships for that business. Exactly one Owner membership exists per business (the person who registered it, or who later used "Add a business" — see "Multi-business membership" below) — a business's Owner membership cannot be duplicated, and **an Owner can never deactivate their own membership in that business**, so a given business can never end up with no one able to manage its users. This invariant is per-business: it does not restrict how many *different* businesses the same identity may be Owner of at once.
@@ -106,6 +119,7 @@ Because email delivery isn't guaranteed, a business can **resend** the same invo
 - Business + Owner registration/login; Owner-created, Owner-deactivated, and Owner-reactivated Staff memberships (an Owner can never deactivate their own membership in that business); JWT auth, scoped to one active business per token; a business-selector screen at login when one identity's credentials match more than one active membership, and an explicit switch-business action afterward — see "Multi-business membership"; self-service forgot-password/reset flow; forced password-change flow for temp-password logins (distinct from the self-service flow, mid-session with a known current password)
 - Client CRUD (soft-delete via `ClientStatus.Removed`, not hard delete)
 - Invoice CRUD with line items (archive via `ArchivedAt`, not hard delete), full status workflow above
+- Optimistic concurrency on invoices, so a write based on a stale read never overwrites a newer change — see "Concurrent changes to an invoice"
 - Kafka-driven overdue pipeline: background job flags overdue invoices → publishes event → consumer sends a structured reminder email (letter format, PDF attached) via Resend + persists a `Notification`
 - Invoice email delivery on Send (PDF attachment + invoice details in body), with a manual Resend capability for any invoice past `Draft`; delivery outcome (`Sent`/`Failed`) tracked per attempt via `Notification` records and reported separately from the Send/Resend action's own (always-independent) success
 - Business-wide default payment details (`Business.PaymentDetails`), viewable/editable by any authenticated business member (Owner or Staff) via a new settings screen; a per-invoice `PaymentDetails` override, snapshotted from the business's current default at invoice creation (or set explicitly), editable only while the invoice is `Draft`, and shown to the client on the invoice PDF and in the Send/Resend/overdue-reminder email bodies when present
@@ -128,3 +142,5 @@ Because email delivery isn't guaranteed, a business can **resend** the same invo
 - Multi-currency, i18n
 - Actual live Kubernetes cluster deployment (manifests only)
 - Advanced reporting/analytics beyond the basic dashboard summary
+- Detecting that an edit form was opened before another user's already-saved change (the client supplies no invoice version) — see "Concurrent changes to an invoice"
+- Claiming invoice rows so that multiple API instances can divide the overdue work (a later step)

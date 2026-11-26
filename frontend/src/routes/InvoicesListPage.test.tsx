@@ -29,11 +29,11 @@ const EMPTY_CLIENTS = {
   totalPages: 1,
 };
 
-function renderInvoicesListPage(capturedUrls: string[]) {
+function renderInvoicesListPage(capturedUrls: string[], items: Invoice[] = []) {
   server.use(
     http.get("*/api/invoices", ({ request }) => {
       capturedUrls.push(request.url);
-      return HttpResponse.json(EMPTY_INVOICES);
+      return HttpResponse.json({ ...EMPTY_INVOICES, items, totalCount: items.length });
     }),
     http.get("*/api/clients", () => HttpResponse.json(EMPTY_CLIENTS)),
   );
@@ -308,5 +308,42 @@ describe("InvoicesListPage denormalized client name", () => {
     );
 
     expect(await screen.findByText("Unknown client")).toBeInTheDocument();
+  });
+});
+
+describe("InvoicesListPage — archive 409 conflict", () => {
+  beforeEach(() => {
+    seedAuthenticatedSession();
+  });
+
+  it("shows the server's title and refetches the list", async () => {
+    const title = "This invoice was changed. Review it and try again.";
+    const invoice = {
+      id: "invoice-1",
+      clientId: "client-1",
+      clientName: "Acme Co",
+      invoiceNumber: "INV-0001",
+      dueDate: "2026-02-01T00:00:00Z",
+      status: "Draft",
+      total: 100,
+      lineItems: [],
+    } as unknown as Invoice;
+    const capturedUrls: string[] = [];
+    renderInvoicesListPage(capturedUrls, [invoice]);
+    server.use(
+      http.delete("*/api/invoices/:id", () => HttpResponse.json({ title }, { status: 409 })),
+    );
+
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: "Actions for INV-0001" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Remove" }));
+    const fetchesBefore = capturedUrls.length;
+    await user.click(
+      within(screen.getByRole("alertdialog")).getByRole("button", { name: "Remove" }),
+    );
+
+    expect(await screen.findByText(title)).toBeInTheDocument();
+    await waitFor(() => expect(capturedUrls.length).toBeGreaterThan(fetchesBefore));
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
   });
 });

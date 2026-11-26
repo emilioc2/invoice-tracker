@@ -16,6 +16,7 @@ import {
   useResendInvoiceEmailMutation,
   useSendInvoiceMutation,
 } from "@/hooks/useInvoices";
+import { extractErrorTitle, isConflictError } from "@/lib/apiErrors";
 import { formatCurrency } from "@/lib/utils";
 import type { EmailDeliveryResult } from "@/types/invoice";
 
@@ -68,16 +69,6 @@ function emailDeliveryMessage(
     : "Email delivery failed. You can try resending it again below.";
 }
 
-function extractErrorTitle(error: unknown): string {
-  if (error instanceof ApiError) {
-    const body = error.body as { title?: string } | null | undefined;
-    if (body && typeof body === "object" && body.title) {
-      return body.title;
-    }
-  }
-  return "Something went wrong. Please try again.";
-}
-
 export function InvoiceDetailPage() {
   const { invoiceId } = useParams<{ invoiceId: string }>();
   const navigate = useNavigate();
@@ -111,7 +102,9 @@ export function InvoiceDetailPage() {
     );
   }
 
-  if (error || !invoice) {
+  // Only when there's nothing to show: a failed background refetch (e.g. after a 409) keeps the
+  // cached invoice and the action error on screen.
+  if (!invoice) {
     return <p className="text-sm text-destructive">Something went wrong loading this invoice.</p>;
   }
 
@@ -142,6 +135,9 @@ export function InvoiceDetailPage() {
       setPendingAction(null);
     } catch (actionErr) {
       setActionError(extractErrorTitle(actionErr));
+      // The invoice changed underneath the user: close the dialog so they review the refetched
+      // invoice before choosing an action again.
+      if (isConflictError(actionErr)) setPendingAction(null);
     }
   };
 

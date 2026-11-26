@@ -1,5 +1,5 @@
 import { QueryClientProvider } from "@tanstack/react-query";
-import { render, screen, waitFor } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
@@ -265,5 +265,39 @@ describe("InvoiceDetailPage — Resend email delivery outcome", () => {
     expect(await screen.findByText("Action failed")).toBeInTheDocument();
     expect(screen.getByText("Invoice is in Draft status.")).toBeInTheDocument();
     expect(screen.queryByText(/email delivery failed/i)).not.toBeInTheDocument();
+  });
+});
+
+const CONFLICT_TITLE = "This invoice was changed. Review it and try again.";
+
+describe("InvoiceDetailPage — 409 conflict", () => {
+  beforeEach(() => {
+    seedAuthenticatedSession();
+  });
+
+  it("shows the server's title, closes the dialog, and refetches without retrying", async () => {
+    let status: Invoice["status"] = "Unpaid";
+    let markPaidCalls = 0;
+    renderDetailPage(buildInvoice({ status }));
+    server.use(
+      http.get("*/api/invoices/:id", () => HttpResponse.json(buildInvoice({ status }))),
+      http.post("*/api/invoices/:id/mark-paid", () => {
+        markPaidCalls += 1;
+        status = "Cancelled"; // the competing change that won
+        return HttpResponse.json({ title: CONFLICT_TITLE }, { status: 409 });
+      }),
+    );
+
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: "Mark paid" }));
+    await user.click(
+      within(screen.getByRole("alertdialog")).getByRole("button", { name: "Mark paid" }),
+    );
+
+    expect(await screen.findByText(CONFLICT_TITLE)).toBeInTheDocument();
+    expect(await screen.findByText("Cancelled")).toBeInTheDocument();
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Mark paid" })).not.toBeInTheDocument();
+    expect(markPaidCalls).toBe(1);
   });
 });

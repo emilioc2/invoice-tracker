@@ -278,3 +278,63 @@ describe("InvoiceFormPage — payment details field", () => {
     expect(screen.queryByLabelText(/payment details/i)).not.toBeInTheDocument();
   });
 });
+
+describe("InvoiceFormPage — 409 conflict on save", () => {
+  const title = "This invoice was changed. Review it and try again.";
+  const draft: Invoice = { ...CREATED_INVOICE, notes: "Original notes" };
+
+  beforeEach(() => {
+    seedAuthenticatedSession();
+    server.use(http.get("*/api/clients", () => HttpResponse.json(CLIENTS_RESPONSE)));
+  });
+
+  /** Saves an edit that conflicts; `afterConflict` is what the refetch then returns. */
+  async function saveIntoConflict(afterConflict: Invoice) {
+    let current = draft;
+    const calls = { get: 0, put: 0 };
+    server.use(
+      http.get("*/api/invoices/:id", () => {
+        calls.get += 1;
+        return HttpResponse.json(current);
+      }),
+      http.put("*/api/invoices/:id", () => {
+        calls.put += 1;
+        current = afterConflict;
+        return HttpResponse.json({ title }, { status: 409 });
+      }),
+    );
+
+    const user = userEvent.setup();
+    renderInvoiceFormPage(`/invoices/${draft.id}/edit`);
+    const notes = await screen.findByDisplayValue("Original notes");
+    await user.clear(notes);
+    await user.type(notes, "My typed notes");
+    await user.click(screen.getByRole("button", { name: /save changes/i }));
+    expect(await screen.findByText(title)).toBeInTheDocument();
+    await waitFor(() => expect(calls.get).toBe(2));
+    return calls;
+  }
+
+  it("shows the title, refetches, and keeps what the user typed without retrying", async () => {
+    const calls = await saveIntoConflict({
+      ...draft,
+      notes: "Someone else's notes",
+      dueDate: "2026-03-15T00:00:00Z",
+    });
+
+    // Give the refetched data a chance to render before asserting the form ignored it.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(screen.getByLabelText(/notes/i)).toHaveValue("My typed notes");
+    expect(screen.getByLabelText(/due date/i)).toHaveValue("2026-02-01");
+    expect(calls.put).toBe(1);
+  });
+
+  it("says the changes were not saved when the invoice is no longer Draft", async () => {
+    await saveIntoConflict({ ...draft, status: "Cancelled" });
+
+    expect(await screen.findByText("This invoice can no longer be edited")).toBeInTheDocument();
+    expect(screen.getByText("Your changes were not saved")).toBeInTheDocument();
+    expect(screen.getByText(title)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /save changes/i })).not.toBeInTheDocument();
+  });
+});

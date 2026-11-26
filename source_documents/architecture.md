@@ -199,6 +199,8 @@ All routes require a JWT bearer token except `register`, `login`, `forgot-passwo
 | DELETE | `/api/invoices/{id}` | Archives (sets `ArchivedAt`) |
 | GET | `/api/invoices/{id}/pdf` | Generates and streams back the invoice PDF |
 
+Every route above that writes an existing invoice (`PUT`, `send`, `mark-paid`, `cancel`, `DELETE`) returns `409 Conflict` when it loses a concurrent-write conflict — see "Optimistic concurrency on `Invoice`" below.
+
 ### Notifications
 | Method | Route | Notes |
 |---|---|---|
@@ -219,6 +221,17 @@ All routes require a JWT bearer token except `register`, `login`, `forgot-passwo
 
 **Security hardening (startup guard, rate limiting, HSTS):** three operational hardening measures, added following an external code review, sit in `Program.cs` alongside the pipeline above. (1) A startup guard (`JwtSecretGuard`) refuses to let the app start in any non-Development environment if the configured `Jwt:Secret` is missing or exactly matches the Development-only placeholder committed in `appsettings.Development.json` — otherwise every JWT in that environment would be signed with a secret that's public in this repo's history. (2) The brute-force-sensitive auth actions (`login`, `register`, `forgot-password`, `reset-password`, `change-password`) carry `[EnableRateLimiting("auth")]`, backed by a fixed-window limiter partitioned per client IP and configured via `RateLimiting:Auth:PermitLimit`/`WindowSeconds` — 10 requests/60 seconds in `appsettings.json`'s production default, rejecting the excess with a plain `429` (no queueing). `appsettings.Development.json` overrides this with a much higher limit so local dev and the integration test suite's many rapid register/login calls never trip it; the dedicated rate-limiter integration test builds its own short-lived `WithWebHostBuilder` host with a tiny limit instead of relying on that shared config. (3) `UseHsts()` runs before `UseHttpsRedirection()` whenever the environment isn't Development, matching ASP.NET Core's documented ordering.
 
+## Optimistic concurrency on `Invoice`
+
+`Invoice` uses PostgreSQL's `xmin` system column as its EF Core concurrency token. PostgreSQL changes `xmin` whenever the row is updated, so no data column is added. Each save of an existing invoice succeeds only if the row's `xmin` still matches the value read; otherwise EF Core raises `DbUpdateConcurrencyException`. This enforces `requirements.md`'s "Concurrent changes to an invoice".
+
+- **Writes covered:** `UpdateInvoiceCommandHandler`, `SendInvoiceCommandHandler`, `MarkInvoicePaidCommandHandler`, `CancelInvoiceCommandHandler`, `ArchiveInvoiceCommandHandler`, and `OverdueInvoiceScannerService`.
+- **All or nothing:** the invoice row update and every related change (e.g. `UpdateInvoice`'s line-item removal and insertion) are committed in one transaction, so a conflict leaves all of them unapplied. Line items carry no token of their own.
+- **API response:** a conflict on any of the five API writes returns `409 Conflict` with the existing error body shape, `{ title }`. The `title` is human-readable and tells the user the invoice was changed and to review it and retry. The translation lives in one place (the API's exception-handling middleware), not in each handler. The server does not retry these requests.
+- **Send:** the conflict surfaces on the status-transition save, before the PDF is generated, so a losing Send creates no `Notification` row and sends no email.
+- **Scanner:** handled by bounded retry — see "`OverdueInvoiceScannerService`" below.
+- **Limit of the check:** it covers the interval between the server's own read and save within one request or scan pass. The client supplies no version, so an edit form opened before another user's already-saved change is not detected (out of scope — see `requirements.md`). A request that reads the invoice after the other change was saved is not a conflict; the existing rules (status transitions, Draft-only edit lock) apply to it.
+
 ## Kafka: overdue-notification pipeline
 
 Three hosted (`BackgroundService`) components, all running inside `InvoiceTracker.Api` (no separate deployable project) — each communicates with the others only via the database or the Kafka topic, never by direct method call, so they could be split into independent processes later with no code change beyond deployment config.
@@ -234,9 +247,14 @@ Runs on an interval (e.g. every 15 minutes). In a **single database transaction*
 
 Using the transactional outbox pattern here (rather than publishing to Kafka directly from the scanner) means the "this invoice is now overdue" fact and "an event needs to be published for it" fact are committed atomically. If the process crashes right after, nothing is lost — the outbox row is already durably recorded and will be picked up on the next relay pass, even though the invoice itself won't be re-selected by the scanner's query (it's no longer freshly overdue, but its outbox row is still unprocessed).
 
+**Concurrency conflicts:** an invoice selected by the scan can be changed (e.g. marked `Paid`, cancelled, or archived) before the scan saves. The `xmin` token (see "Optimistic concurrency on `Invoice`" above) makes that save fail, so the scanner never overwrites the newer state with `Overdue`.
+- The whole pass rolls back: no status changes and no `OutboxMessage` rows are committed, including those for invoices that did not conflict.
+- The scanner then re-runs the pass from the query, in a new transaction with no tracked entities or pending outbox rows carried over from the failed attempt. An invoice that is no longer eligible is therefore not selected.
+- Retries are bounded by a small fixed limit. Once it is reached, the scanner stops and leaves the work to the next scheduled pass.
+
 **OutboxMessage entity**: `Id, Type, Payload (JSON), OccurredAt, ProcessedAt (nullable)`
 
-**Known limitation — single-instance only:** `OverdueInvoiceScannerService`'s scan-and-flip is not protected by any cross-instance mutual exclusion (no distributed/advisory lock). It assumes exactly one running instance of the API. This is consistent with the project's existing single-instance scope (one EC2 `t3.micro` running the full stack; the Kubernetes manifests are artifacts only, not a live cluster — see `requirements.md`). If the API is ever horizontally scaled, a distributed lock (or a Postgres advisory lock held for the duration of the scan) must be added around this step first — without it, two instances could race to flip and publish for the same invoice.
+**Known limitation — single-instance only:** `OverdueInvoiceScannerService`'s scan-and-flip is not protected by any cross-instance mutual exclusion (no distributed/advisory lock). It assumes exactly one running instance of the API. This is consistent with the project's existing single-instance scope (one EC2 `t3.micro` running the full stack; the Kubernetes manifests are artifacts only, not a live cluster — see `requirements.md`). If the API is ever horizontally scaled, a distributed lock (or a Postgres advisory lock held for the duration of the scan) must be added around this step first — without it, two instances could race to flip and publish for the same invoice. (The `xmin` concurrency token stops two racing passes from both committing a flip for the same invoice, but it does not claim rows or divide work between instances; multi-instance support remains a later step.)
 
 ### 2. `OutboxRelayService` — publishes outbox entries to Kafka
 
@@ -327,7 +345,7 @@ public interface IInvoicePdfService
 Implemented in `Application/Common/Services/` (not Infrastructure — it only orchestrates `IApplicationDbContext` for the Invoice+LineItems+Client+Business assembly query and `IPdfGenerator` for rendering, both of which are already Application-layer-visible dependencies). `GetInvoicePdfQueryHandler`, `SendInvoiceCommandHandler`, and `ResendInvoiceEmailCommandHandler` all depend on this instead of each assembling the query themselves.
 
 **`SendInvoiceCommandHandler` sequence (replaces the plain status-flip):**
-1. Load the invoice (`BusinessId`-scoped), call `Invoice.TransitionTo(InvoiceStatus.Unpaid)` (sets `IssueDate = now` as already specified), save. This is the transition proper — if it fails (e.g. invoice not in `Draft`), the whole command fails as it always has, and nothing below runs.
+1. Load the invoice (`BusinessId`-scoped), call `Invoice.TransitionTo(InvoiceStatus.Unpaid)` (sets `IssueDate = now` as already specified), save. This is the transition proper — if it fails (e.g. invoice not in `Draft`, or the save loses a concurrency conflict, which returns `409`), the whole command fails, and nothing below runs: no `Notification` row and no email.
 2. Once committed, call `IInvoicePdfService.GenerateAsync(...)`.
 3. Insert a `Notification` row (`Status = Pending`, `NotificationType = InvoiceSent`, `SourceEventId = Guid.NewGuid()`), then call `IEmailSender.SendAsync(client.Email, subject, bodyWithInvoiceDetails, [pdfAttachment], ct)`.
 4. On success, update the row to `Sent`, `SentAt = now`; on failure (exception or non-success result), update to `Failed`. Either outcome is returned alongside the (already-committed) invoice — the email step never rolls back step 1.
@@ -464,6 +482,8 @@ The example above shows only the `['invoices']` invalidation for brevity. In pra
 
 Pages call these hooks directly (`const { data, isLoading } = useInvoicesQuery(filters)`) — no manual loading/error state, no manual refetch-after-mutation wiring.
 
+**Conflict (`409`) handling:** when an invoice action (send, mark-paid, cancel, archive — from the detail page or the list) or an edit save returns `409`, the UI shows the response's `title` to the user and refetches the invoice, so the user reviews its current state before retrying. The refetch belongs in the invoice mutation hooks (invalidating the invoice's query keys on a `409`), the same place as the success invalidation above. The UI does not retry the request automatically.
+
 **Forms pattern** — a Zod schema defines both the TypeScript type and the validation rules, wired into React Hook Form via `zodResolver`:
 
 ```ts
@@ -508,6 +528,12 @@ Full HTTP pipeline, real database, real migrations:
 - Multi-tenancy isolation — Business A creates a client, an invoice, and (indirectly, via an overdue invoice) a notification; Business B's JWT requests each of the three → `404`, proving the BusinessId-scoping rule holds at the HTTP layer for all three resources, not just one
 - Client & Invoice CRUD — including the Draft-only edit lock, and that removing a Client (`Status → Removed`) or archiving an Invoice (`ArchivedAt`) each hides the record from the default list without deleting it
 - Invoice numbering concurrency — fire concurrent create-invoice requests for the same business, assert no duplicate numbers (proves the row-locking counter approach under contention)
+- Invoice write conflicts (real Postgres, since the in-memory provider has no `xmin`) — force each conflict deterministically by committing a competing change between the writer's read and its save, not by relying on timing:
+  - each of update, send, mark-paid, cancel, and archive returns `409` with a `title`, and the competing change remains intact
+  - a losing update leaves the invoice fields and line items unchanged
+  - a losing send calls `IEmailSender` zero times and creates no `Notification` row
+  - a scanner pass whose save conflicts commits no status changes and no `OutboxMessage` rows from that attempt; the retry leaves an invoice marked `Paid` in the meantime as `Paid` with no outbox row, and still flags the other eligible invoices
+  - a scanner pass that conflicts on every attempt stops at the retry limit and commits nothing
 - Role-based authorization — Staff attempting `POST /api/users` → `403`; Owner succeeds; Owner attempting to deactivate their own account → `400`; Owner reactivating a previously deactivated Staff user succeeds and the user can log in again
 - Dashboard summary — seed invoices across statuses, assert the numbers match
 - PDF export — response is a valid PDF (content-type + `%PDF` magic bytes), not a visual/content assertion
@@ -531,6 +557,7 @@ A handful of the highest-value cases, not exhaustive coverage:
 - `InvoiceStatusBadge` renders the right label per status
 - `ProtectedRoute` redirects when unauthenticated
 - Invoice list status filter produces the right query params against a mocked API
+- A `409` from an invoice action or edit shows the returned message and refetches the invoice
 
 ## README outline
 

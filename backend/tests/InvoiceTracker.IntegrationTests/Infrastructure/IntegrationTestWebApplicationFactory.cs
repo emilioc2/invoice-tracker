@@ -49,6 +49,8 @@ public class IntegrationTestWebApplicationFactory : WebApplicationFactory<Progra
 
     public TestEmailSender EmailSender { get; } = new();
 
+    public CompetingWriteInterceptor CompetingWrites { get; } = new();
+
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
         builder.UseEnvironment("Development");
@@ -85,7 +87,8 @@ public class IntegrationTestWebApplicationFactory : WebApplicationFactory<Progra
             // EF Core in-memory — migrations are applied for real in InitializeAsync below.
             services.RemoveAll<DbContextOptions<ApplicationDbContext>>();
             services.AddDbContext<ApplicationDbContext>(options =>
-                options.UseNpgsql(_dbContainer.GetConnectionString()));
+                options.UseNpgsql(_dbContainer.GetConnectionString())
+                    .AddInterceptors(CompetingWrites));
         });
     }
 

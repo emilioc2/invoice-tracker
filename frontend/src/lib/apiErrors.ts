@@ -17,6 +17,22 @@ interface ApiErrorBody {
 
 const DEFAULT_MESSAGE = "Something went wrong. Please try again.";
 
+/** The server's `title` from a failed request, for errors shown outside a form. */
+export function extractErrorTitle(error: unknown): string {
+  if (error instanceof ApiError) {
+    const body = error.body as ApiErrorBody | null | undefined;
+    if (body && typeof body === "object" && body.title) {
+      return body.title;
+    }
+  }
+  return DEFAULT_MESSAGE;
+}
+
+/** `409 Conflict`: the write lost to a concurrent change, so what's on screen is stale. */
+export function isConflictError(error: unknown): boolean {
+  return error instanceof ApiError && error.status === 409;
+}
+
 /**
  * Applies an error from a failed auth mutation to an RHF form: field-level errors are set
  * directly on matching fields (via `fieldMap`, mapping the backend's PascalCase property name to
