@@ -40,9 +40,10 @@ public interface IIdentityService
 
     /// <summary>
     /// Returns the matching identity's Id/Email/MustChangePassword if <paramref name="email"/>/
-    /// <paramref name="password"/> are a valid combination, otherwise null (no distinction made
-    /// between "no such user" and "wrong password" — that's the caller's job to keep generic for
-    /// security).
+    /// <paramref name="password"/> are a valid combination and the identity is not locked out,
+    /// otherwise null (no distinction made between "no such user", "wrong password" and "locked" —
+    /// that's the caller's job to keep generic for security). A wrong password counts towards
+    /// lockout; see architecture.md's "Account lockout".
     /// </summary>
     Task<AuthenticatedIdentityDto?> ValidateCredentialsAsync(string email, string password);
 

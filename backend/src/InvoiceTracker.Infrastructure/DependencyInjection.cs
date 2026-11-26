@@ -41,6 +41,11 @@ public static class DependencyInjection
                 // matching FluentValidation validators in the Application layer.
                 options.Password.RequiredLength = 8;
                 options.Password.RequireNonAlphanumeric = false;
+
+                // Account lockout (see architecture.md): fixed, not configurable.
+                options.Lockout.MaxFailedAccessAttempts = 5;
+                options.Lockout.DefaultLockoutTimeSpan = TimeSpan.FromMinutes(15);
+                options.Lockout.AllowedForNewUsers = true;
             })
             .AddEntityFrameworkStores<ApplicationDbContext>()
             .AddDefaultTokenProviders();
@@ -104,6 +109,7 @@ public static class DependencyInjection
 
         services.AddHttpContextAccessor();
         services.AddScoped<ICurrentUserService, CurrentUserService>();
+        services.AddScoped<ILoginAttemptStore, LoginAttemptStore>();
         services.AddScoped<IIdentityService, IdentityService>();
         services.AddScoped<IJwtTokenGenerator, JwtTokenGenerator>();
 

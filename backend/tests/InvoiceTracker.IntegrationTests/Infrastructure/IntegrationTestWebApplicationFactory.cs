@@ -50,6 +50,9 @@ public class IntegrationTestWebApplicationFactory : WebApplicationFactory<Progra
 
     public TestEmailSender EmailSender { get; } = new();
 
+    /// <summary>For tests that need their own database on the same container (migration tests).</summary>
+    public string ConnectionString => _dbContainer.GetConnectionString();
+
     public CompetingWriteInterceptor CompetingWrites { get; } = new();
 
     protected override void ConfigureWebHost(IWebHostBuilder builder)

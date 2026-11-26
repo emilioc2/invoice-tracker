@@ -9,7 +9,7 @@ Eternity Invoicing is a multi-tenant web application that allows businesses to m
 | Area | Decision |
 |---|---|
 | Backend | C# / .NET Core Web API, layered/clean architecture (Domain / Application / Infrastructure / API) |
-| Auth | ASP.NET Core Identity (password hashing, lockout, email-confirmation/reset token plumbing) underneath, issuing JWT bearer tokens for the SPA to call the API cross-origin. Includes self-service "forgot password" flow (Identity reset token + email via `IEmailSender` + reset-password page). Also includes a separate **forced password-change flow** for temp-password logins (see "Forced password change for temp-password logins" below) — distinct from the self-service flow above, since it happens mid-session with a known current password rather than via a reset token; tracked via a `MustChangePassword` flag on the user's identity (see "Multi-business membership" below) (response-body/DB state, not a JWT claim), consistent with this row's minimal-JWT, no-refresh-token design. No refresh-token flow — an expired JWT simply forces re-login (the frontend intercepts `401` and redirects to `/login`). This stateless, no-refresh-token design also means there is no token-revocation mechanism: deactivating a user (see User entity below) transitions them to `UserStatus.Deactivated` immediately and blocks all future logins, but does not revoke any JWT already issued to that user — a token issued before deactivation remains valid and usable until it naturally expires at the end of its configured lifetime. This is an accepted limitation of the design, not a bug. |
+| Auth | ASP.NET Core Identity (password hashing, lockout, email-confirmation/reset token plumbing) underneath, issuing JWT bearer tokens for the SPA to call the API cross-origin. Repeated wrong passwords at login lock the identity temporarily (see "Account lockout" below). Includes self-service "forgot password" flow (Identity reset token + email via `IEmailSender` + reset-password page). Also includes a separate **forced password-change flow** for temp-password logins (see "Forced password change for temp-password logins" below) — distinct from the self-service flow above, since it happens mid-session with a known current password rather than via a reset token; tracked via a `MustChangePassword` flag on the user's identity (see "Multi-business membership" below) (response-body/DB state, not a JWT claim), consistent with this row's minimal-JWT, no-refresh-token design. No refresh-token flow — an expired JWT simply forces re-login (the frontend intercepts `401` and redirects to `/login`). This stateless, no-refresh-token design also means there is no token-revocation mechanism: deactivating a user (see User entity below) transitions them to `UserStatus.Deactivated` immediately and blocks all future logins, but does not revoke any JWT already issued to that user — a token issued before deactivation remains valid and usable until it naturally expires at the end of its configured lifetime. This is an accepted limitation of the design, not a bug. |
 | Database | PostgreSQL |
 | Messaging | Kafka, **KRaft mode** (no separate Zookeeper container — lighter footprint) |
 | Frontend | React + TypeScript |
@@ -70,6 +70,39 @@ A Staff user created via the Multi-user onboarding flow above receives an auto-g
 - The forced change happens **mid-session, with the user's current (temp) password known to them** — this is a different situation from "I forgot my password entirely," which the existing self-service forgot-password/reset-password flow (reset token via email) already covers. The two flows are independent and neither replaces the other: forgot-password/reset-password is unaffected by this feature.
 - Completing the forced change requires only a new password meeting the same password-strength rules as every other password set in the system — the user does not need to re-supply their current (temp) password, since already holding a valid JWT issued at the moment they logged in with it is proof enough; on success, `MustChangePassword` clears to `false` and the user has normal access from then on, with no new login required.
 - This flow applies only to Staff users created with a temp password. A newly-registered Owner chooses their own password at registration, so `MustChangePassword` is always `false` for a freshly registered Owner.
+
+## Account lockout
+
+Repeated wrong passwords temporarily lock a person's login, to limit password guessing. A lockout belongs to the user identity, not to a membership, so it applies to Owners and Staff alike and to every business the identity belongs to. See `architecture.md`'s "Account lockout".
+
+**Locking**
+
+- When 5 consecutive password attempts at login fail for an identity, the system shall lock that identity for 15 minutes.
+- When login attempts for one identity fail concurrently, the system shall count every failed attempt made while the identity is not locked, so that parallel guessing cannot undercount.
+- While an identity is locked, the system shall reject every login for it, including one with the correct password.
+- While an identity is locked, the system shall not count further attempts or extend the lockout.
+- When the 15 minutes have passed, the system shall accept the correct password again and shall count failures from zero.
+
+**What the caller sees**
+
+- When the system rejects a login because the identity is locked, the system shall return the same `401` status and generic message as for a wrong password.
+- The login response shall not reveal that an identity is locked or whether an email address has an account.
+- When a login names an email that has no identity, the system shall respond as it did before lockout was introduced and shall record nothing.
+
+**Clearing**
+
+- When a login's password is accepted, the system shall reset the identity's failed-attempt count to zero.
+- When a password reset through the forgot-password flow succeeds, the system shall clear the identity's failed-attempt count and any lockout.
+- If a password reset fails (for example, an invalid token or a password that is too weak), then the system shall leave the count and lockout unchanged.
+
+**Scope**
+
+- The system shall have lockout enabled for every identity, both existing and newly created.
+- A lockout shall not affect tokens already issued: a signed-in session keeps working, including "switch business".
+- The system shall keep per-IP rate limiting on the auth endpoints.
+- This behaviour adds no UI change.
+
+**Known limit — deliberate lockout:** someone who knows an email address can lock that account by submitting wrong passwords, and can do so again after each lockout ends. A successful password reset unlocks the account.
 
 ## Multi-business membership
 
@@ -201,6 +234,7 @@ Several API instances may run against the same database and Kafka broker without
 ## In scope
 
 - Business + Owner registration/login; Owner-created, Owner-deactivated, and Owner-reactivated Staff memberships (an Owner can never deactivate their own membership in that business); JWT auth, scoped to one active business per token; a business-selector screen at login when one identity's credentials match more than one active membership, and an explicit switch-business action afterward — see "Multi-business membership"; self-service forgot-password/reset flow; forced password-change flow for temp-password logins (distinct from the self-service flow, mid-session with a known current password)
+- Temporary account lockout after repeated failed logins — see "Account lockout"
 - Client CRUD (soft-delete via `ClientStatus.Removed`, not hard delete)
 - Invoice CRUD with line items (archive via `ArchivedAt`, not hard delete), full status workflow above
 - Optimistic concurrency on invoices, so a write based on a stale read never overwrites a newer change — see "Concurrent changes to an invoice"

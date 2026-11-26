@@ -144,13 +144,13 @@ All routes require a JWT bearer token except `register`, `login`, `forgot-passwo
 | Method | Route | Notes |
 |---|---|---|
 | POST | `/api/auth/register` | Creates a new identity (if the email has none yet) + a new Business + an Owner membership. `409 Conflict` if the email already has an identity — directs the caller to log in and use "Add a business" instead. See "Multi-business membership" |
-| POST | `/api/auth/login` | `{ email, password }`. Exactly one active membership → returns a JWT + `MustChangePassword`, unchanged from before. More than one active membership → returns `{ requiresBusinessSelection: true, preAuthToken, memberships[] }` instead, no usable token yet. Zero active memberships → `401`, identical to bad credentials |
+| POST | `/api/auth/login` | `{ email, password }`. Exactly one active membership → returns a JWT + `MustChangePassword`, unchanged from before. More than one active membership → returns `{ requiresBusinessSelection: true, preAuthToken, memberships[] }` instead, no usable token yet. Zero active memberships → `401`, identical to bad credentials. A locked identity → the same `401`, even with the correct password — see "Account lockout" |
 | POST | `/api/auth/select-business` | `{ preAuthToken, businessId }`. Completes a login that returned `requiresBusinessSelection: true` — re-validates the membership server-side, then returns the normal JWT response |
 | POST | `/api/auth/switch-business` | Requires a valid JWT. `{ businessId }`. Re-validates the caller's identity holds an `Active` membership in the target business (`404` otherwise — never trusts the client-supplied id), then issues a brand-new JWT scoped to it. The previous token is not revoked |
 | POST | `/api/auth/businesses` | Requires a valid JWT ("Add a business"). Creates a new Business + an Owner membership for the caller's existing identity (no new identity/password), then behaves like `switch-business` into it |
 | GET | `/api/auth/memberships` | Requires a valid JWT. Returns the caller's own active memberships (`businessId`, `businessName`, `role`) — lets the frontend's business switcher do a real lazy fetch on open, rather than relying only on whatever `memberships` list a prior multi-membership login happened to return in this session |
 | POST | `/api/auth/forgot-password` | Triggers reset email via `IEmailSender` |
-| POST | `/api/auth/reset-password` | Consumes the reset token, sets new password |
+| POST | `/api/auth/reset-password` | Consumes the reset token, sets new password. On success, also clears the failed-attempt count and any lockout |
 | POST | `/api/auth/change-password` | Requires a valid JWT. Takes `{ newPassword }` — no `currentPassword` required, since the caller already holds a valid JWT issued at the moment they authenticated with the temp password; clears `MustChangePassword` on the caller's identity (not any one membership — see "Multi-business membership"). See "Forced password change" below |
 
 **JWT claims, worked example:** a token issued for a person who is Owner of Business A and also Staff of Business B always carries exactly one `businessId` + one `role` claim — whichever business the token was issued for:
@@ -219,7 +219,42 @@ Every route above that writes an existing invoice (`PUT`, `send`, `mark-paid`, `
 
 **PDF generation — single query:** `GET /api/invoices/{id}/pdf` should assemble the invoice (with line items), client, and business data needed for the template via one query with the necessary joins/projections (scoped by the current business), not three sequential round trips — the business lookup in particular has no dependency on the invoice query's result and shouldn't wait on it.
 
-**Security hardening (startup guard, rate limiting, HSTS):** three operational hardening measures, added following an external code review, sit in `Program.cs` alongside the pipeline above. (1) A startup guard (`JwtSecretGuard`) refuses to let the app start in any non-Development environment if the configured `Jwt:Secret` is missing or exactly matches the Development-only placeholder committed in `appsettings.Development.json` — otherwise every JWT in that environment would be signed with a secret that's public in this repo's history. (2) The brute-force-sensitive auth actions (`login`, `register`, `forgot-password`, `reset-password`, `change-password`) carry `[EnableRateLimiting("auth")]`, backed by a fixed-window limiter partitioned per client IP and configured via `RateLimiting:Auth:PermitLimit`/`WindowSeconds` — 10 requests/60 seconds in `appsettings.json`'s production default, rejecting the excess with a plain `429` (no queueing). `appsettings.Development.json` overrides this with a much higher limit so local dev and the integration test suite's many rapid register/login calls never trip it; the dedicated rate-limiter integration test builds its own short-lived `WithWebHostBuilder` host with a tiny limit instead of relying on that shared config. (3) `UseHsts()` runs before `UseHttpsRedirection()` whenever the environment isn't Development, matching ASP.NET Core's documented ordering. Behind a reverse proxy, the client IP and protocol these measures rely on come from forwarded headers — see "Running multiple API instances and behind a proxy" below.
+**Security hardening (startup guard, rate limiting, HSTS):** three operational hardening measures, added following an external code review, sit in `Program.cs` alongside the pipeline above. (1) A startup guard (`JwtSecretGuard`) refuses to let the app start in any non-Development environment if the configured `Jwt:Secret` is missing or exactly matches the Development-only placeholder committed in `appsettings.Development.json` — otherwise every JWT in that environment would be signed with a secret that's public in this repo's history. (2) The brute-force-sensitive auth actions (`login`, `register`, `forgot-password`, `reset-password`, `change-password`) carry `[EnableRateLimiting("auth")]`, backed by a fixed-window limiter partitioned per client IP and configured via `RateLimiting:Auth:PermitLimit`/`WindowSeconds` — 10 requests/60 seconds in `appsettings.json`'s production default, rejecting the excess with a plain `429` (no queueing). This limit is per client IP; the per-identity limit is described under "Account lockout". `appsettings.Development.json` overrides this with a much higher limit so local dev and the integration test suite's many rapid register/login calls never trip it; the dedicated rate-limiter integration test builds its own short-lived `WithWebHostBuilder` host with a tiny limit instead of relying on that shared config. (3) `UseHsts()` runs before `UseHttpsRedirection()` whenever the environment isn't Development, matching ASP.NET Core's documented ordering. Behind a reverse proxy, the client IP and protocol these measures rely on come from forwarded headers — see "Running multiple API instances and behind a proxy" below.
+
+## Account lockout
+
+Implements `requirements.md`'s "Account lockout". It uses ASP.NET Core Identity's existing `AspNetUsers` columns (`AccessFailedCount`, `LockoutEnd`, `LockoutEnabled`); no column is added. Everything stays in Infrastructure behind `IIdentityService`: its contract, `LoginCommandHandler`, the API surface and the frontend do not change. Because the state is in PostgreSQL, it is shared by all API instances and survives restarts.
+
+**Options** (set in `AddIdentity`, fixed rather than configurable): `Lockout.MaxFailedAccessAttempts = 5`, `Lockout.DefaultLockoutTimeSpan = 15 minutes`, `Lockout.AllowedForNewUsers = true`.
+
+**Migration:** a data-only EF Core migration sets `LockoutEnabled = true` on every existing identity where it is not already true.
+
+**Do not use `UserManager.AccessFailedAsync` to count failures.** It reads the count, increments it in memory and saves under the `ConcurrencyStamp` check, so of several parallel failures all but one can return a concurrency failure and go uncounted. `CheckPasswordAsync` alone, which login used before this feature, does no lockout handling at all. Instead, an `ILoginAttemptStore` (Infrastructure) makes each change in a single SQL `UPDATE`, so PostgreSQL's row lock serializes concurrent writers:
+
+| Operation | Applies when | Effect |
+|---|---|---|
+| Record a failure | lockout enabled and not currently locked | `AccessFailedCount + 1`; if that reaches 5, set `LockoutEnd = now + 15 minutes` and reset the count to 0 |
+| Clear on accepted password | not currently locked | count to 0, `LockoutEnd` to null; reports whether a row was updated |
+| Clear on password reset | always | count to 0, `LockoutEnd` to null |
+
+"Currently locked" means `LockoutEnd` is later than now. Each statement that changes a row also writes a new `ConcurrencyStamp`, so a stale `UserManager` update of the same identity fails instead of overwriting the count or lockout.
+
+**`ValidateCredentialsAsync`** returns null (which `LoginCommandHandler` already turns into the generic `401`) or the identity:
+1. Find the identity by email. None → null, as before.
+2. Read whether it is locked, then verify the password with `CheckPasswordAsync`. The password is verified even when locked, so that a locked account does not respond noticeably faster than a wrong password.
+3. Locked → null, with nothing recorded.
+4. Wrong password → record a failure, return null.
+5. Correct password → clear on accepted password. If no row was updated, a concurrent attempt locked the identity after step 2: return null. Otherwise return the identity.
+
+The count is cleared once the password is accepted, including when the login then continues to business selection or is rejected for having no active membership.
+
+**`ResetPasswordAsync`:** after `UserManager.ResetPasswordAsync` succeeds, clear on password reset. A failed reset changes nothing.
+
+**Unaffected:** `select-business` (including with a `preAuthToken` issued before the lockout), `switch-business`, `change-password` and already-issued JWTs do not check lockout. The per-IP `auth` rate limiter stays as described under "Security hardening".
+
+**Known limits:**
+- Someone who knows an email address can deliberately lock that account; a password reset unlocks it.
+- Attempts already being verified in parallel when the fifth failure is recorded can still test a password. A correct one is rejected by step 5 if the lockout has been written by then, but the lockout is not a strict cap of 5 guesses under heavy parallelism.
 
 ## Optimistic concurrency on `Invoice`
 
@@ -627,6 +662,13 @@ Pure domain/application logic, no database, no network:
 - `SendInvoiceCommandHandler`: status transition still succeeds and persists when `IEmailSender` throws/returns failure; `Notification` recorded as `Sent` on success and `Failed` on failure, in both cases `NotificationType = InvoiceSent`
 - `ResendInvoiceEmailCommandHandler`: rejects a `Draft` invoice with no side effects; succeeds for `Unpaid`/`Overdue`/`Paid`/`Cancelled` without mutating invoice status; records a new `Notification` with a fresh `SourceEventId` each call
 - `ResendEmailSender`: builds a correct JSON request with base64-encoded attachments when present (against a fake `HttpMessageHandler`, no real Resend call); sends the `Idempotency-Key` header only when a key is supplied; surfaces `409 invalid_idempotent_request` distinctly from `409 concurrent_idempotent_requests` and other failures
+- Account lockout in `IdentityService` (mocked `UserManager` and `ILoginAttemptStore`):
+  - the configured Identity options are 5 attempts, 15 minutes, enabled for new users
+  - an unknown email returns null and records nothing
+  - a wrong password records one failure and returns null
+  - a locked identity returns null with the correct and with a wrong password, still verifies the password, and records nothing
+  - a correct password clears the count and returns the identity; if the clear updates no row, it returns null
+  - a successful password reset clears the count and lockout; a failed one does not
 - `ChangePasswordCommandHandler`: resolves the caller via `ICurrentUserService` (never a client-supplied id), sets the new password without a current-password check, and clears `MustChangePassword` to `false` on success; `ChangePasswordCommandValidator` enforces the same shared `PasswordRules()` used by `RegisterCommandValidator`/`ResetPasswordCommandValidator`
 - `GetBusinessProfileQueryHandler` / `UpdatePaymentDetailsCommandHandler`: both resolve the business via `ICurrentUserService.BusinessId`; `UpdatePaymentDetailsCommandHandler` writes the submitted value (including setting it back to `null`) with no role check performed
 - `CreateInvoiceCommandHandler`: `PaymentDetails` is snapshotted from the business's current `Business.PaymentDetails` when the create request supplies no override; an explicit override in the request is used instead of the business default; the snapshotted/overridden value is unaffected by a later change to `Business.PaymentDetails`
@@ -638,6 +680,14 @@ Pure domain/application logic, no database, no network:
 
 Full HTTP pipeline, real database, real migrations:
 - Auth — register creates Business+Owner; login succeeds/fails correctly; forgot/reset-password round trip (with a fake `IEmailSender` registered for tests, never a real Resend call)
+- Account lockout (real Postgres; expiry is tested by moving `LockoutEnd` into the past, not by waiting):
+  - 4 failures then the correct password succeeds and resets the count; 4 further failures still do not lock
+  - after 5 failures, the correct password returns `401` with a body matching that of a wrong password and of an unknown email (ignoring per-request fields such as a trace id)
+  - after expiry, the correct password succeeds; an attempt made while locked does not move `LockoutEnd`
+  - parallel failures: 4 concurrent wrong-password requests leave `AccessFailedCount = 4`; 5 or more concurrent requests leave the identity locked
+  - a successful reset-password unlocks the account and the new password logs in; a failed reset leaves it locked
+  - a JWT issued before the lockout still works; a lockout applies to an identity with memberships in two businesses
+  - an Owner-created Staff identity and a registered Owner both have `LockoutEnabled = true`; the migration enables it on an existing identity that had it off
 - Multi-tenancy isolation — Business A creates a client, an invoice, and (indirectly, via an overdue invoice) a notification; Business B's JWT requests each of the three → `404`, proving the BusinessId-scoping rule holds at the HTTP layer for all three resources, not just one
 - Client & Invoice CRUD — including the Draft-only edit lock, and that removing a Client (`Status → Removed`) or archiving an Invoice (`ArchivedAt`) each hides the record from the default list without deleting it
 - Invoice numbering concurrency — fire concurrent create-invoice requests for the same business, assert no duplicate numbers (proves the row-locking counter approach under contention)
@@ -707,7 +757,7 @@ The actual `README.md`, written once implementation starts, will cover:
 8. Database migrations — how they're applied (auto-applied on container startup, or manual `dotnet ef database update`)
 9. Deployment — Vercel's git-integration for the frontend; GitHub Actions building/pushing the API image to GHCR, then how it's rolled out on the EC2 instance; note on the Kubernetes manifests being present but not live
 10. CI/CD — what the GitHub Actions pipeline actually runs
-11. **Design decisions & trade-offs** — the most important section: clean architecture + CQRS/MediatR, JWT+Identity over cookie auth, transactional outbox for Kafka publishing, database-driven reminder retry rather than Kafka redelivery, KRaft mode Kafka, the Resend sandbox-mode delivery limitation, the `t3.micro` RAM trade-off and mitigations, why K8s manifests aren't live, Draft-only invoice editing, centralized status transitions (`TransitionTo`) applied consistently across Invoice/Client/User, soft-delete via `Status`/`ArchivedAt` over hard delete, per-business invoice numbering under concurrency, idempotent Kafka consumption via `SourceEventId`, duplicate-send protection via the Resend `Idempotency-Key`, multi-instance safety through `FOR UPDATE SKIP LOCKED` claims, shared Data Protection keys, trusted-network forwarded headers, per-instance rate limiting
+11. **Design decisions & trade-offs** — the most important section: clean architecture + CQRS/MediatR, JWT+Identity over cookie auth, transactional outbox for Kafka publishing, database-driven reminder retry rather than Kafka redelivery, KRaft mode Kafka, the Resend sandbox-mode delivery limitation, the `t3.micro` RAM trade-off and mitigations, why K8s manifests aren't live, Draft-only invoice editing, centralized status transitions (`TransitionTo`) applied consistently across Invoice/Client/User, soft-delete via `Status`/`ArchivedAt` over hard delete, per-business invoice numbering under concurrency, idempotent Kafka consumption via `SourceEventId`, duplicate-send protection via the Resend `Idempotency-Key`, multi-instance safety through `FOR UPDATE SKIP LOCKED` claims, shared Data Protection keys, trusted-network forwarded headers, per-instance rate limiting, account lockout counted atomically in the database (and its deliberate-lockout trade-off)
 12. Known limitations / possible future work — ties back to `requirements.md`'s out-of-scope list
 13. Folder structure overview (brief, linking back to this document)
 

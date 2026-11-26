@@ -32,6 +32,7 @@ These are authoritative. If this file conflicts with them, they win; update this
 - **Overdue reminders:** the Kafka consumer only records the `Notification` (`Pending`) and commits. `OverdueReminderDispatcher` claims rows (`FOR UPDATE SKIP LOCKED`), commits the claim before sending, makes up to 5 attempts with backoff and sends a Resend `Idempotency-Key`. Never re-send a `Sent` row; send nothing if the invoice is archived or no longer `Overdue`. Kafka does not redeliver uncommitted offsets to a running consumer, so never rely on that for retries.
 - **Invoice numbers:** per business (`INV-0001`), from a locked `BusinessInvoiceCounter` row.
 - **Multiple instances:** the scanner and outbox relay claim rows with `FOR UPDATE SKIP LOCKED`; the app creates the Kafka topic itself; Data Protection keys live in Postgres; forwarded headers are honoured only from `ForwardedHeaders:KnownNetworks`. Auth rate limiting is still per instance.
+- **Lockout:** 5 failed logins lock an identity for 15 minutes, with the same generic 401; a password reset unlocks. Failures are counted with atomic SQL (`ILoginAttemptStore`), not `AccessFailedAsync`. Known minor issue: a failure recorded at the same moment as a password change or reset makes that write fail with a 400; retrying works.
 
 ## Running and testing
 
@@ -68,11 +69,10 @@ One roadmap step at a time, in this order. Don't bundle steps.
 
 ## Roadmap (agreed with the owner)
 
-Done: cancel Overdue invoices; no reminder for cancelled, paid or archived invoices; Overdue only after the due date passes; concurrency control on `Invoice` (step 3); reminder retry (step 4); running multiple API instances (step 5).
+Done: cancel Overdue invoices; no reminder for cancelled, paid or archived invoices; Overdue only after the due date passes; concurrency control on `Invoice` (step 3); reminder retry (step 4); running multiple API instances (step 5); account lockout (step 6).
 
 Next, in order (numbers match the full plan):
 
-6. **Account lockout:** login currently skips Identity lockout.
 8. **Partial payments** (before 7): payment ledger; new `PartiallyPaid` status plus badge, with `Overdue` taking priority; reminders and dashboard use the balance due; any member records payments, only the Owner voids them (which is how a Paid invoice is reverted); cancel blocked while payments exist.
 7. **Token storage** (last): short-lived access token in memory, rotating refresh token in an HttpOnly cookie, assuming a custom domain. Must work locally on `localhost`. **May be merged and pushed but must not be deployed until the domain exists:** first disable Vercel auto-deploy and pin the server to an earlier image tag.
 

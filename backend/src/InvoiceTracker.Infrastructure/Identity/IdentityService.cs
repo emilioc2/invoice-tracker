@@ -1,4 +1,5 @@
 using InvoiceTracker.Application.Common.Interfaces;
+using InvoiceTracker.Infrastructure.Persistence;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
 
@@ -12,9 +13,16 @@ public class IdentityService : IIdentityService
 {
     private readonly UserManager<ApplicationUser> _userManager;
 
-    public IdentityService(UserManager<ApplicationUser> userManager)
+    private readonly ILoginAttemptStore _loginAttempts;
+
+    private readonly ApplicationDbContext _dbContext;
+
+    public IdentityService(
+        UserManager<ApplicationUser> userManager, ILoginAttemptStore loginAttempts, ApplicationDbContext dbContext)
     {
+        _dbContext = dbContext;
         _userManager = userManager;
+        _loginAttempts = loginAttempts;
     }
 
     public async Task<IdentityResultDto> CreateUserAsync(Guid userId, string email, string password, bool mustChangePassword = false)
@@ -42,8 +50,23 @@ public class IdentityService : IIdentityService
             return null;
         }
 
+        // The password is verified even when locked, so a locked account does not respond
+        // noticeably faster than a wrong password.
+        var isLockedOut = await _userManager.IsLockedOutAsync(user);
         var isValidPassword = await _userManager.CheckPasswordAsync(user, password);
-        return isValidPassword
+        if (isLockedOut)
+        {
+            return null;
+        }
+
+        if (!isValidPassword)
+        {
+            await _loginAttempts.RecordFailureAsync(user.Id);
+            return null;
+        }
+
+        // No row updated means a concurrent attempt locked the identity after the read above.
+        return await _loginAttempts.TryClearOnAcceptedPasswordAsync(user.Id)
             ? new AuthenticatedIdentityDto(user.Id, user.Email ?? email, user.MustChangePassword)
             : null;
     }
@@ -91,9 +114,13 @@ public class IdentityService : IIdentityService
 
         var result = await _userManager.ResetPasswordAsync(user, token, newPassword);
 
-        return result.Succeeded
-            ? IdentityResultDto.Success()
-            : IdentityResultDto.Failure(result.Errors.Select(e => e.Description));
+        if (!result.Succeeded)
+        {
+            return IdentityResultDto.Failure(result.Errors.Select(e => e.Description));
+        }
+
+        await _loginAttempts.ClearOnPasswordResetAsync(user.Id);
+        return IdentityResultDto.Success();
     }
 
     public async Task<IdentityResultDto> SetPasswordAsync(Guid userId, string newPassword)
@@ -108,6 +135,12 @@ public class IdentityService : IIdentityService
         // at the login that used the (temp) password — see this method's own doc comment on
         // IIdentityService. RemovePasswordAsync + AddPasswordAsync is used instead of
         // UserManager.ChangePasswordAsync specifically because the latter requires the old password.
+        //
+        // One transaction, so the identity is never visible without a password: the first write
+        // locks the row until commit, which makes a concurrent failed login's count wait instead of
+        // changing ConcurrencyStamp between these saves. Returning early rolls everything back.
+        await using var transaction = await _dbContext.Database.BeginTransactionAsync();
+
         var removeResult = await _userManager.RemovePasswordAsync(user);
         if (!removeResult.Succeeded)
         {
@@ -127,9 +160,14 @@ public class IdentityService : IIdentityService
         if (user.MustChangePassword)
         {
             user.MustChangePassword = false;
-            await _userManager.UpdateAsync(user);
+            var updateResult = await _userManager.UpdateAsync(user);
+            if (!updateResult.Succeeded)
+            {
+                return IdentityResultDto.Failure(updateResult.Errors.Select(e => e.Description));
+            }
         }
 
+        await transaction.CommitAsync();
         return IdentityResultDto.Success();
     }
 }
