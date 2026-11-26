@@ -1,67 +1,83 @@
 # Business Invoice Tracker
 
-Multi-tenant invoice tracking system: React + TypeScript frontend, C#/.NET Core backend, PostgreSQL, Kafka.
+Multi-tenant invoice tracking: React + TypeScript SPA, .NET API, PostgreSQL, Kafka. The original build is complete and live; work is now on the roadmap below.
 
 ## Source of truth
 
-Before making any implementation decision, check:
-- `source_documents/requirements.md` — product requirements, domain model, in/out of scope
-- `source_documents/architecture.md` — technical architecture: backend layering, CQRS/MediatR pattern, API routes, Kafka event contract, frontend structure, test plan, README outline, build order
+- `source_documents/requirements.md` — product behaviour, domain model, in/out of scope
+- `source_documents/architecture.md` — layering, API routes, Kafka pipeline, frontend structure, test plan
 
-These two documents are authoritative. If something here conflicts with them, they win — update this file instead.
+These are authoritative. If this file conflicts with them, they win; update this file. `README.md` covers running, testing and deployment in detail.
 
-## Tech stack
+## Stack
 
-- Backend: C# / .NET Core Web API, Clean Architecture (Domain/Application/Infrastructure/Api), CQRS via MediatR, FluentValidation
-- Database: PostgreSQL via EF Core
-- Messaging: Kafka (KRaft mode), transactional outbox pattern for publishing
-- Auth: ASP.NET Core Identity + JWT bearer tokens
-- Email: Resend via `IEmailSender` abstraction
-- PDF: QuestPDF
-- Frontend: React + TypeScript (Vite), React Router, TanStack Query, React Hook Form + Zod, Tailwind CSS + shadcn/ui
-- Testing: xUnit/FluentAssertions/NSubstitute + Testcontainers (backend), Vitest/React Testing Library/MSW (frontend)
+- Backend: .NET 10, Clean Architecture (Domain/Application/Infrastructure/Api), CQRS via MediatR, FluentValidation, EF Core + PostgreSQL, ASP.NET Core Identity + JWT, QuestPDF, Resend behind `IEmailSender`
+- Messaging: Kafka (KRaft mode), transactional outbox
+- Frontend: React 19 + TypeScript (Vite), React Router, TanStack Query, React Hook Form + Zod, Tailwind + shadcn/ui
+- Tests: xUnit/FluentAssertions/NSubstitute + Testcontainers; Vitest/React Testing Library/MSW
 
 ## Key conventions
 
-- **Multi-tenancy**: every query/command handler filters by `BusinessId`, resolved server-side from the JWT via `ICurrentUserService` — never trust a client-supplied business ID. Cross-tenant access returns `404`, not `403`.
-- **CQRS**: one command/query class + one handler class per use case (see `architecture.md`'s folder layout). Controllers only build a command/query and call `_mediator.Send(...)` — never call application logic directly.
-- **Validation**: a FluentValidation validator per command/query, run automatically via the `ValidationBehavior` MediatR pipeline — handlers assume input is already valid.
-- **Soft delete**: use `ArchivedAt` (nullable timestamp) on Client and Invoice, never a hard delete. `null` = active.
-- **Invoice edit lock**: `PUT /api/invoices/{id}` only works while `Status = Draft`. Once sent (`Unpaid`), line items/due date/client are immutable — further changes mean Cancel + recreate.
-- **Invoice status workflow**: `Draft → Unpaid → Overdue → Paid`, `Draft/Unpaid/Overdue → Cancelled` (not allowed once `Paid`; `Cancelled` is terminal).
-- **Kafka reliability**: status changes that need to publish an event use the transactional outbox pattern (`OutboxMessage` table) — never publish to Kafka directly inside the same method that updates the database.
-- **Idempotency (crash-safe, not just redelivery-safe)**: the Kafka consumer writes a `Notification` row as `Status = Pending` *before* calling `IEmailSender`, then updates it to `Sent`/`Failed` after. A `SourceEventId` match with `Status = Sent` is skipped; a match with `Status = Pending` is retried. Never check-then-send-then-record — that ordering has a crash window that causes real duplicate sends.
-- **Per-business invoice numbering**: `INV-0001`, `INV-0002`, scoped per business, generated transactionally via a `BusinessInvoiceCounter` row under row-level locking — not a native Postgres sequence (impractical for tenants created at runtime).
-- **Invoice dates**: `IssueDate` is never directly editable — it's `null` while `Draft` and gets set automatically (and becomes immutable) the moment the invoice is sent. `CreatedAtDate` is the separate, system-set audit timestamp from row creation.
-- **User deactivation**: Owner can deactivate a Staff user (`IsActive = false`); an Owner can never deactivate their own account — there is exactly one Owner per business, so this is what prevents a business from losing all user-management access.
+- **Multi-tenancy:** every handler filters by `BusinessId` from the JWT (`ICurrentUserService`), never from the client. Cross-tenant access returns `404`, not `403`.
+- **Memberships:** one identity can belong to several businesses through `UserBusinessMembership` (role + status per business). Each token is scoped to one business.
+- **CQRS:** one command/query and handler per use case. Controllers only call `_mediator.Send(...)`. Validation runs in the `ValidationBehavior` pipeline.
+- **Status changes** go through each entity's `TransitionTo` method; `Status` setters are private.
+- **Invoice workflow:** `Draft → Unpaid → Overdue`, `Unpaid/Overdue → Paid`, `Draft/Unpaid/Overdue → Cancelled`. `Paid` cannot be cancelled; `Cancelled` is terminal.
+- **Overdue:** only once the due date has fully passed (`DueDate` before today 00:00 UTC).
+- **Edit lock:** invoices are editable only while `Draft`. `IssueDate` is set when sent and never edited.
+- **Soft delete:** never hard-delete. Invoices use `ArchivedAt`; clients use `Status = Removed`.
+- **Users:** the Owner (shown as "Admin" in the UI) can deactivate and reactivate Staff memberships, never their own. One Owner per business.
+- **Outbox:** never publish to Kafka in the method that changes business data; write an `OutboxMessage` in the same transaction.
+- **Reminder idempotency:** write the `Notification` as `Pending` before sending, then `Sent`/`Failed`. Skip events already `Sent`. Send nothing if the invoice is archived or no longer `Overdue`.
+- **Invoice numbers:** per business (`INV-0001`), from a locked `BusinessInvoiceCounter` row.
 
-## Secrets handling
+## Running and testing
 
-The real `Resend:ApiKey` lives only in `dotnet user-secrets` for the `InvoiceTracker.Api` project — never in a committed file. **Never run `dotnet user-secrets list` (or `cat`/print the secrets.json file) and let its raw output reach a tool-output transcript** — its output format is `Resend:ApiKey = <value>` (spaces around `=`), which has repeatedly broken naive `sed`/regex redaction attempts and leaked the real key into transcripts. If a subagent (e.g. QA, verifying a real Resend send) needs the key, retrieve it into a shell variable without ever printing the raw value, e.g.:
+- Full stack: `docker compose up -d` (UI `localhost:5173`, API `localhost:5100`). Native loop: see README.
+- Migrations are manual: `dotnet ef database update` from `backend/src/InvoiceTracker.Api`. Missing schema shows up as generic 500s.
+- Tests: `dotnet test` in `backend/` (integration tests need Docker); `npm test`, `npm run build` in `frontend/`.
+- Integration tests use real Postgres, no real Kafka.
+- When exercising a running stack, set `RESEND_API_KEY=""` and `Resend__ApiKey=""` so no real email goes out, and don't disturb existing local volumes.
+- Docker builds need a few GB free; low disk space has crashed Docker here.
+
+## Secrets
+
+The real `Resend:ApiKey` lives only in `dotnet user-secrets` for `InvoiceTracker.Api` (or an uncommitted env var). **Never print it:** do not run `dotnet user-secrets list` or print `secrets.json` into tool output. Its `Resend:ApiKey = <value>` format has defeated naive redaction before. If a key is truly needed, capture it without echoing:
 ```
 RESEND_KEY=$(dotnet user-secrets list | grep "Resend:ApiKey" | sed 's/^Resend:ApiKey = //')
 ```
-then use `$RESEND_KEY` directly inside subsequent commands (e.g. a `curl` `Authorization` header) — never `echo`/`cat` the variable or the raw `list` output itself.
-
-## Testing
-
-- Backend unit tests: pure domain/application logic, mocked dependencies — no real database or Kafka.
-- Backend integration tests: `WebApplicationFactory` + Testcontainers-provisioned real Postgres — no real Kafka (see `architecture.md`'s "Kafka testing" decision).
-- Frontend tests: a handful of high-value cases (form validation, status badge, protected route, filter query params) — not exhaustive coverage.
-
-## What's explicitly out of scope
-
-See `requirements.md` for the full list — notably: real payment gateway integration, recurring invoices, multi-currency/i18n, a live Kubernetes cluster (manifests are artifacts only), and advanced reporting beyond the dashboard summary. Don't add these unless asked.
+then use `$RESEND_KEY` inside commands only.
 
 ## Development workflow
 
-Each step in the Build order below is one "sequence activity" and follows this loop — do not skip steps of this loop or bundle multiple build-order steps together:
+One roadmap step at a time, in this order. Don't bundle steps.
 
-1. **Route the work to the right subagent** — use `csharp-developer` for backend/.NET work, `react-developer` for frontend/React work. Don't implement backend or frontend code directly without going through the matching subagent.
-2. **`invoice-qa-engineer` tests it** — after the dev subagent finishes a step, `invoice-qa-engineer` writes/runs the relevant tests from this document's "Testing" section and, where applicable (anything involving the running application — API endpoints, the Kafka pipeline, a UI screen), verifies it actually works in a local environment (`docker-compose up` + `dotnet test`/`npm test`/manual exercising) — not just that the code compiles.
-3. **Commit** — once a step is implemented and verified by `invoice-qa-engineer`, the orchestrating session (not a subagent) commits the change with a message describing that step. Don't commit a step that hasn't been tested yet. **Subagents never run `git commit` (or `git push`) themselves, under any circumstances** — not `csharp-developer`/`react-developer` after implementing, and not `invoice-qa-engineer` after verifying. Committing is how the QA gate is enforced, so a subagent committing its own work bypasses that gate even if the work happens to be fine. A subagent that finishes a step hands back to the orchestrator; the orchestrator routes to QA, then commits.
-4. **Push only when explicitly asked** — commits stay local until the project owner asks for a push.
+1. **Docs first:** check both source documents; if behaviour changes, update them (`analyst` agent, with the owner's approval) before any code.
+2. **Implement** with `csharp-developer` (backend) or `react-developer` (frontend), not directly.
+3. **Test** with `invoice-qa-engineer`, including a live check for anything touching the running app.
+4. **Commit** from the main session only, after QA passes. Subagents never commit or push. Stage files by name.
+5. **Push only when asked.**
 
-## Build order
+## Deployment
 
-Follow the sequence in `architecture.md`'s "Build order" section — domain/persistence first, then auth, then core CRUD, then the Kafka pipeline, then frontend, then containerization/deployment/CI.
+- Pushing `main` deploys the frontend automatically (Vercel).
+- Pushing `main` with backend changes publishes a new `latest` image, but the EC2 server only updates on a manual `docker compose pull && docker compose up -d`. Deploy both together when the frontend depends on a backend change.
+
+## Roadmap (agreed with the owner)
+
+Done: cancel Overdue invoices; no reminder for cancelled, paid or archived invoices; Overdue only after the due date passes.
+
+Next, in order (numbers match the full plan):
+
+3. **Concurrency on `Invoice`:** Postgres `xmin` token, `409` on conflict. Today the scanner can overwrite a just-recorded `Paid` with `Overdue`.
+4. **Reminder retry:** a `Failed` send is likely never redelivered by Kafka (from code reading, not reproduced), despite what the docs say. Make the consumer ingest only, add a dispatcher with backoff, use a Resend `Idempotency-Key`.
+5. **Multiple instances:** scanner and relay claim rows with `FOR UPDATE SKIP LOCKED`; create the topic with several partitions; share Data Protection keys; handle forwarded headers for rate limiting.
+6. **Account lockout:** login currently skips Identity lockout.
+8. **Partial payments** (before 7): payment ledger; new `PartiallyPaid` status plus badge, with `Overdue` taking priority; reminders and dashboard use the balance due; any member records payments, only the Owner voids them (which is how a Paid invoice is reverted); cancel blocked while payments exist.
+7. **Token storage** (last): short-lived access token in memory, rotating refresh token in an HttpOnly cookie, assuming a custom domain. Must work locally on `localhost`. **May be merged and pushed but must not be deployed until the domain exists:** first disable Vercel auto-deploy and pin the server to an earlier image tag.
+
+Full analysis: `~/.claude/plans/theres-a-couple-of-majestic-wave-of-36251b9e-90cf-4c9b-9150-3f53bb5218ca.md` (local to the owner's machine).
+
+## Out of scope
+
+Payment gateway integration, recurring invoices, multi-currency/i18n, a live Kubernetes cluster (manifests are artifacts only), and reporting beyond the dashboard summary. See `requirements.md`.
