@@ -28,7 +28,8 @@ public class NoOpEmailSender : IEmailSender
         string subject,
         string body,
         IReadOnlyList<EmailAttachment> attachments,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        string? idempotencyKey = null)
     {
         _logger.LogInformation("[NoOpEmailSender] Would send to {To} | Subject: {Subject} | Body: {Body}", to, subject, body);
 

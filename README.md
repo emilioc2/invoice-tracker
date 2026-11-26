@@ -34,10 +34,12 @@ React SPA (Vercel)  --HTTPS-->  .NET API (EC2, behind Caddy)  --->  PostgreSQL
                                         +--> Kafka (overdue-invoice events)
                                         |          |
                                         |          v
-                                        +--> OverdueNotificationConsumer --> Resend (email)
+                                        +--> OverdueNotificationConsumer --> PostgreSQL (Notification row)
+                                        |
+                                        +--> OverdueReminderDispatcher --> Resend (email)
 ```
 
-The API is a layered Clean Architecture project (`Domain` → `Application` → `Infrastructure` → `Api`), with each use case implemented as a single MediatR command/query + handler. Invoice status changes that need to notify a client go through a transactional outbox (`OutboxMessage` table) rather than publishing to Kafka directly inside the same transaction, so a Kafka hiccup can never lose or duplicate an overdue-reminder email. See `source_documents/architecture.md` for the full design, including the domain model, Kafka event contract, and every request-handling pattern.
+The API is a layered Clean Architecture project (`Domain` → `Application` → `Infrastructure` → `Api`), with each use case implemented as a single MediatR command/query + handler. Invoice status changes that need to notify a client go through a transactional outbox (`OutboxMessage` table) rather than publishing to Kafka directly inside the same transaction, so a Kafka outage only delays an overdue reminder. The consumer just records the reminder; delivery and retry are driven from the database by a separate dispatcher. See `source_documents/architecture.md` for the full design, including the domain model, Kafka event contract, and every request-handling pattern.
 
 ## Live deployment
 
@@ -136,7 +138,7 @@ There are two independent email-sending paths, and three ways to verify either o
 | Trigger | Flow |
 |---|---|
 | Manual — `POST /api/invoices/{id}/send` or `POST /api/invoices/{id}/resend-email` | Handler calls `IEmailSender.SendAsync` directly within the request; the response body's `emailDelivery.status` already tells you `Sent` or `Failed` with no further digging needed. |
-| Automatic overdue reminder | `OverdueInvoiceScannerService` (every `Kafka:OverdueScanIntervalMinutes`, default 15 min) flags `Unpaid`, non-archived invoices whose due date has fully passed (`DueDate` before 00:00 UTC today, so never on the due date itself) and writes an outbox row → `OutboxRelayService` (every `Kafka:OutboxRelayIntervalSeconds`, default 15s) publishes it to the `invoice-overdue` Kafka topic → `OverdueNotificationConsumer` (a separate background service) consumes it and calls `IEmailSender.SendAsync`. |
+| Automatic overdue reminder | `OverdueInvoiceScannerService` (every `Kafka:OverdueScanIntervalMinutes`, default 15 min) flags `Unpaid`, non-archived invoices whose due date has fully passed (`DueDate` before 00:00 UTC today, so never on the due date itself) and writes an outbox row → `OutboxRelayService` (every `Kafka:OutboxRelayIntervalSeconds`, default 15s) publishes it to the `invoice-overdue` Kafka topic → `OverdueNotificationConsumer` consumes it and records a `Pending` `Notification` (it sends nothing) → `OverdueReminderDispatcher` (every `Reminders:DispatchIntervalSeconds`, default 15s) emails it, retrying a failure 1 min, 5 min, 30 min and 2 h later (five attempts in all). |
 
 ### Local default: no real email is sent unless you configure a Resend key
 
@@ -162,19 +164,19 @@ Look for one of these lines, matching whichever sender is actually registered:
 
 - `[NoOpEmailSender] Would send to {To} | Subject: {Subject} | Body: {Body}` (plus a `[NoOpEmailSender] Would attach {FileName} ({ByteCount} bytes)` line per attachment) — confirms the pipeline reached the send step, no real API key configured.
 - `[ResendEmailSender] Sent to {To} | Subject: {Subject} | Attachments: {AttachmentCount}` — confirms a real Resend call succeeded.
-- `Failed to send invoice email for invoice {InvoiceId}.` / `Failed to send overdue notification email for invoice {InvoiceId}.` — the send threw; the exception detail is logged right above this line.
+- `Failed to send invoice email for invoice {InvoiceId}.` / `Failed to send overdue notification email for invoice {InvoiceId} (attempt {Attempt} of {MaxAttempts}).` — the send threw; the exception detail is logged right above this line.
 
 For the overdue path specifically, you can watch it happen in order:
 1. `Flagged {Count} invoice(s) as Overdue and queued their outbox events.` (scanner)
 2. *(no explicit success line for the relay — see the Outbox check below)*
-3. `Notification for event {EventId} already Sent; skipping.` only appears on Kafka redelivery of an already-processed event — its *absence* on first delivery is expected, not a bug.
+3. The consumer logs nothing for a normally recorded event; the next line is the sender's, once the dispatcher picks the reminder up. `Notification for event {EventId} already recorded; skipping.` only appears if Kafka delivers an event a second time.
 
 ### 2. The `Notification` row — the authoritative record, per invoice
 
 ```
 GET /api/notifications?invoiceId={id}
 ```
-(or visit `/notifications` in the frontend). Each row has `status` (`Pending`/`Sent`/`Failed`), `sentAt`, and the exact email `message` body that was sent. `Pending` lingering for more than a few seconds means something crashed mid-send — check the logs above for that invoice's id.
+(or visit `/notifications` in the frontend). Each row has `status` (`Pending`/`Sent`/`Failed`), `sentAt`, and the exact email `message` body that was sent. For an overdue reminder, `Pending` means it is waiting for the dispatcher or being attempted, and `Failed` may still be retried (the `NextAttemptAt` column in the database says when; null means no further automatic attempt). A reminder left `Pending` by a crash is retried when its 5-minute claim expires. For a manual send, a lingering `Pending` means something crashed mid-send and nothing retries it — check the logs for that invoice's id and resend.
 
 ### 3. The database directly (useful for the overdue pipeline's intermediate steps)
 
@@ -186,7 +188,7 @@ A non-null `ProcessedAt` confirms `OutboxRelayService` successfully published th
 
 ```bash
 docker exec -it invoicetracker-postgres psql -U invoicetracker -d invoicetracker \
-  -c "SELECT \"Id\", \"InvoiceId\", \"NotificationType\", \"Status\", \"SentAt\" FROM \"Notifications\" ORDER BY \"SentAt\" DESC NULLS FIRST LIMIT 5;"
+  -c "SELECT \"Id\", \"InvoiceId\", \"NotificationType\", \"Status\", \"SentAt\", \"AttemptCount\", \"NextAttemptAt\" FROM \"Notifications\" ORDER BY \"SentAt\" DESC NULLS FIRST LIMIT 5;"
 ```
 
 ### 4. Resend's own dashboard (only if you configured a real API key)
@@ -283,7 +285,9 @@ The frontend has no custom GitHub Actions workflow — Vercel's own git integrat
 - **Centralized status transitions (`TransitionTo`)** — `Invoice`, `Client`, and `UserBusinessMembership` each guard their own status changes through a single domain method rather than letting every caller re-implement "is this transition legal," so the transition rules live in exactly one place per entity.
 - **Soft delete via `Status`/`ArchivedAt`, never a hard delete** — a removed client or archived invoice simply stops appearing in default list views; the row (and its history) is never destroyed.
 - **Per-business invoice numbering under concurrency** — `INV-0001`, `INV-0002`, etc., scoped per business, generated via an atomic `INSERT ... ON CONFLICT DO UPDATE` upsert on `BusinessInvoiceCounter` (deliberately not explicit row-locking, and not a native Postgres sequence, which would mean dynamically running `CREATE SEQUENCE` for every business created at runtime).
-- **Idempotent Kafka consumption via `SourceEventId`** — the overdue-reminder consumer records a `Pending` `Notification` row *before* attempting to send, keyed by the triggering event's id, so a crash between sending and recording can never result in a duplicate send or a silently lost attempt.
+- **Idempotent Kafka consumption via `SourceEventId`** — the consumer records at most one `Notification` per event (unique `SourceEventId`) and commits the offset only once that is saved; if saving fails it seeks back and tries the same message again.
+- **Database-driven reminder retry, not Kafka redelivery** — an uncommitted offset is not redelivered to a running consumer, and a later commit skips past it, so delivery and retry belong to `OverdueReminderDispatcher`. It claims due rows with `FOR UPDATE SKIP LOCKED` and commits the claim before sending.
+- **Duplicate-send protection via the Resend `Idempotency-Key`** — every attempt for a reminder to the same recipient reuses one key, so a retry after a crash does not send twice. Resend keeps keys for 24 hours, so this does not cover a retry made after a longer outage.
 
 ## Known limitations / possible future work
 

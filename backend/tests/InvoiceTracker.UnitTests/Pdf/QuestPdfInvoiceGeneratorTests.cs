@@ -70,6 +70,22 @@ public class QuestPdfInvoiceGeneratorTests
         bytesWith.Length.Should().BeGreaterThan(bytesWithout.Length);
     }
 
+    [Fact]
+    public async Task GenerateInvoicePdfAsync_SameInvoiceRenderedAtDifferentTimes_IsByteIdentical()
+    {
+        var business = InvoiceSeeding.MakeBusiness();
+        var client = InvoiceSeeding.MakeClient(business.Id);
+        var invoice = MakeInvoiceWithLineItem(business.Id, client.Id, "Bank: Acme Bank");
+        var generator = new QuestPdfInvoiceGenerator();
+
+        var first = await generator.GenerateInvoicePdfAsync(invoice, client, business, CancellationToken.None);
+        // PDF dates have one-second resolution, so the renders must straddle a second boundary.
+        await Task.Delay(TimeSpan.FromMilliseconds(2100));
+        var second = await generator.GenerateInvoicePdfAsync(invoice, client, business, CancellationToken.None);
+
+        second.Should().Equal(first);
+    }
+
     [Theory]
     [InlineData(null)]
     [InlineData("")]

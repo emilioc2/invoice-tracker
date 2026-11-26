@@ -32,14 +32,15 @@ public class TestEmailSender : IEmailSender
         string subject,
         string body,
         IReadOnlyList<EmailAttachment> attachments,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        string? idempotencyKey = null)
     {
         if (ShouldFail)
         {
             throw new InvalidOperationException("TestEmailSender configured to fail.");
         }
 
-        _sentEmails.Enqueue(new SentEmail(to, subject, body, attachments));
+        _sentEmails.Enqueue(new SentEmail(to, subject, body, attachments, idempotencyKey));
         return Task.CompletedTask;
     }
 
@@ -52,4 +53,4 @@ public class TestEmailSender : IEmailSender
     }
 }
 
-public record SentEmail(string To, string Subject, string Body, IReadOnlyList<EmailAttachment> Attachments);
+public record SentEmail(string To, string Subject, string Body, IReadOnlyList<EmailAttachment> Attachments, string? IdempotencyKey = null);

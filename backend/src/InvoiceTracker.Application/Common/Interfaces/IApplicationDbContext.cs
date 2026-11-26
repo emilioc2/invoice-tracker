@@ -1,4 +1,5 @@
 using InvoiceTracker.Domain.Entities;
+using InvoiceTracker.Domain.Enums;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Storage;
 
@@ -50,4 +51,34 @@ public interface IApplicationDbContext
     /// so numbering and invoice creation commit (or roll back) together.
     /// </summary>
     Task<int> GetNextInvoiceNumberAsync(Guid businessId, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Atomically claims the overdue reminder that has been due longest, or returns null if none is
+    /// due. Claiming sets the row to Pending, leases it until <paramref name="leaseUntil"/> and
+    /// increments its attempt count. Concurrent callers never receive the same row, and a row
+    /// another caller is claiming is skipped rather than waited on. Outside an explicit
+    /// transaction the claim is committed when this returns. The result is not tracked.
+    /// </summary>
+    Task<Notification?> ClaimNextDueReminderAsync(
+        DateTime now, DateTime leaseUntil, int maxAttempts, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Records a claimed attempt's outcome and releases the lease, but only if the row is not Sent
+    /// and its attempt count still equals <paramref name="claimedAttemptCount"/>. Returns false,
+    /// changing nothing, otherwise.
+    /// </summary>
+    Task<bool> TryRecordReminderOutcomeAsync(
+        Guid notificationId,
+        int claimedAttemptCount,
+        NotificationStatus status,
+        DateTime? sentAt,
+        DateTime? nextAttemptAt,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Closes out (Failed, no further attempts) Pending overdue reminders whose lease expired with
+    /// all attempts used, i.e. the process stopped during the final attempt. Returns the row count.
+    /// </summary>
+    Task<int> FailExpiredFinalReminderAttemptsAsync(
+        DateTime now, int maxAttempts, CancellationToken cancellationToken = default);
 }

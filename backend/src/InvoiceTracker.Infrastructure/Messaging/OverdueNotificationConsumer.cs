@@ -1,7 +1,6 @@
 using System.Text.Json;
 using Confluent.Kafka;
 using InvoiceTracker.Application.Common.Interfaces;
-using InvoiceTracker.Application.Common.Models;
 using InvoiceTracker.Application.Invoices.Common;
 using InvoiceTracker.Domain.Entities;
 using InvoiceTracker.Domain.Enums;
@@ -11,20 +10,23 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
+using Npgsql;
 
 namespace InvoiceTracker.Infrastructure.Messaging;
 
 /// <summary>
-/// Subscribed to the <c>invoice-overdue</c> topic. Crash-safe idempotent consumption per this
-/// project's hard rule: a <see cref="Notification"/> row is written as <see cref="NotificationStatus.Pending"/>
-/// *before* <see cref="IEmailSender.SendAsync"/> is ever called, never after — a check-then-send-then-record
-/// ordering has a crash window between "sent" and "recorded" that causes real duplicate sends, and
-/// this ordering closes it: a crash can only ever leave a Pending row behind to retry, never a
-/// second Sent row for the same SourceEventId.
+/// Subscribed to the <c>invoice-overdue</c> topic. Ingests events only: it records what must be sent
+/// as a <see cref="Notification"/> row, and <see cref="OverdueReminderDispatcher"/> owns delivery and
+/// retry. Kafka is not a retry mechanism here: an uncommitted offset is not redelivered to a running
+/// consumer, and committing a later message on the partition commits past it. So an offset is
+/// committed only once its event is recorded (or needs no record), and a failure to record it seeks
+/// back to the same offset before anything later is consumed.
 /// </summary>
 public class OverdueNotificationConsumer : BackgroundService
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
+
+    private static readonly TimeSpan IngestRetryDelay = TimeSpan.FromSeconds(5);
 
     private readonly IServiceScopeFactory _scopeFactory;
     private readonly KafkaSettings _settings;
@@ -50,13 +52,8 @@ public class OverdueNotificationConsumer : BackgroundService
 
     private void ConsumeLoop(CancellationToken stoppingToken)
     {
-        // EnableAutoCommit is deliberately false: librdkafka's auto-commit timer advances the
-        // committed offset based purely on a message having been returned from Consume(), with no
-        // regard for whether this consumer's Pending-row-write / send / Sent-row-update has
-        // actually finished. That breaks the crash-safety guarantee the Pending-before-send design
-        // relies on (a crash could leave the offset committed with no Pending row to retry, so the
-        // notification is silently dropped). Instead, the offset for each message is committed
-        // manually below, only once ProcessMessageAsync has fully finished for it.
+        // Auto-commit would advance the offset as soon as Consume() returned a message, whether or
+        // not it had been recorded. Offsets are committed manually in HandleMessageAsync.
         var config = new ConsumerConfig
         {
             BootstrapServers = _settings.BootstrapServers,
@@ -92,41 +89,10 @@ public class OverdueNotificationConsumer : BackgroundService
                     continue;
                 }
 
-                try
-                {
-                    // Deliberately synchronous-wait: this loop already runs on its own dedicated
-                    // thread (see ExecuteAsync), and Confluent.Kafka's own Consume() call is
-                    // itself blocking, so there's no async context above this to free up.
-                    var processedSuccessfully =
-                        ProcessMessageAsync(result.Message.Value, stoppingToken).GetAwaiter().GetResult();
-
-                    if (processedSuccessfully)
-                    {
-                        // Only commit once the Pending-row-write / send / Sent-row-update sequence
-                        // has actually finished for this message — never ahead of it.
-                        consumer.Commit(result);
-                    }
-                    else
-                    {
-                        // The Notification ended up Failed (email send threw): leave the offset
-                        // uncommitted so Kafka can redeliver this message, which is the only retry
-                        // path Failed rows get per the design (see ProcessMessageAsync's XML doc).
-                        _logger.LogWarning(
-                            "Notification ended up Failed for invoice-overdue message at offset {Offset}; " +
-                            "not committing so Kafka can redeliver it.",
-                            result.Offset);
-                    }
-                }
-                catch (Exception ex)
-                {
-                    // Deliberately not committing here either: an exception means we can't be sure
-                    // the Pending row was ever written/updated, so relying on Kafka redelivery (by
-                    // leaving the offset uncommitted) is what keeps this crash-safe.
-                    _logger.LogError(
-                        ex,
-                        "Failed to process invoice-overdue message at offset {Offset}; relying on Kafka redelivery.",
-                        result.Offset);
-                }
+                // Deliberately synchronous-wait: this loop already runs on its own dedicated
+                // thread (see ExecuteAsync), and Confluent.Kafka's own Consume() call is
+                // itself blocking, so there's no async context above this to free up.
+                HandleMessageAsync(consumer, result, stoppingToken).GetAwaiter().GetResult();
             }
         }
         finally
@@ -136,130 +102,123 @@ public class OverdueNotificationConsumer : BackgroundService
     }
 
     /// <summary>
-    /// Returns whether the offset for this message is safe to commit: <c>true</c> once the
-    /// Notification row has reached <see cref="NotificationStatus.Sent"/> (including the
-    /// already-processed skip case) or the invoice status check found the invoice no longer owed
-    /// (not <see cref="InvoiceStatus.Overdue"/>, or archived), <c>false</c> if it ended up <see cref="NotificationStatus.Failed"/>
-    /// — the caller must leave the offset uncommitted in that case so Kafka redelivery remains the
-    /// retry path for Failed rows, per this class's crash-safety design.
-    ///
-    /// Per architecture.md's updated "OverdueNotificationConsumer" section, the PDF-generation step
-    /// (<see cref="IInvoicePdfService.GenerateAsync"/>) is deliberately inside the same try/catch as
-    /// the <see cref="IEmailSender.SendAsync"/> call below: if the invoice can no longer be loaded
-    /// (or PDF rendering otherwise throws), that must land the Notification row as
-    /// <see cref="NotificationStatus.Failed"/> rather than leaving it stuck <c>Pending</c> — exactly
-    /// the same crash-safe guarantee the send-failure path already provided, just extended to cover
-    /// this new step too. The row is still always written as <c>Pending</c> *before* either step
-    /// runs, so a crash here still only ever leaves a row behind to retry, never a second Sent row.
+    /// Ingests one message and commits its offset. On failure, commits nothing, rewinds the consumer
+    /// to this offset and waits, so the next Consume() returns the same message again.
     /// </summary>
-    private async Task<bool> ProcessMessageAsync(string payload, CancellationToken cancellationToken)
+    private async Task HandleMessageAsync(
+        IConsumer<string, string> consumer,
+        ConsumeResult<string, string> result,
+        CancellationToken cancellationToken)
     {
-        var @event = JsonSerializer.Deserialize<InvoiceOverdueEvent>(payload, JsonOptions);
+        try
+        {
+            await IngestAsync(result.Message.Value, cancellationToken);
+            consumer.Commit(result);
+        }
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+        {
+            _logger.LogError(
+                ex,
+                "Failed to ingest invoice-overdue message at offset {Offset}; retrying in {Delay}.",
+                result.Offset, IngestRetryDelay);
+
+            try
+            {
+                consumer.Seek(result.TopicPartitionOffset);
+            }
+            catch (KafkaException seekException)
+            {
+                // E.g. the partition was reassigned; the offset is still uncommitted, so whoever
+                // owns the partition next starts from it.
+                _logger.LogWarning(seekException, "Could not seek back to offset {Offset}.", result.Offset);
+            }
+
+            await Task.Delay(IngestRetryDelay, cancellationToken)
+                .ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        }
+        catch (Exception)
+        {
+            // Shutting down mid-ingest: leave the offset uncommitted for the next start.
+        }
+    }
+
+    /// <summary>
+    /// Returning means the message is handled and its offset may be committed; throwing means it
+    /// must be processed again.
+    /// </summary>
+    private async Task IngestAsync(string payload, CancellationToken cancellationToken)
+    {
+        InvoiceOverdueEvent? @event;
+        try
+        {
+            @event = JsonSerializer.Deserialize<InvoiceOverdueEvent>(payload, JsonOptions);
+        }
+        catch (JsonException ex)
+        {
+            _logger.LogWarning(ex, "Could not deserialize invoice-overdue payload: {Payload}", payload);
+            return;
+        }
 
         if (@event is null)
         {
             _logger.LogWarning("Could not deserialize invoice-overdue payload: {Payload}", payload);
-            return true;
+            return;
         }
 
         using var scope = _scopeFactory.CreateScope();
         var dbContext = scope.ServiceProvider.GetRequiredService<IApplicationDbContext>();
-        var emailSender = scope.ServiceProvider.GetRequiredService<IEmailSender>();
-        var invoicePdfService = scope.ServiceProvider.GetRequiredService<IInvoicePdfService>();
 
-        var notification = await dbContext.Notifications
-            .FirstOrDefaultAsync(n => n.SourceEventId == @event.EventId, cancellationToken);
-
-        if (notification is not null && notification.Status == NotificationStatus.Sent)
+        if (await dbContext.Notifications.AnyAsync(n => n.SourceEventId == @event.EventId, cancellationToken))
         {
-            // Ordinary at-least-once redelivery of an event we already fully processed — never
-            // call IEmailSender again for it.
-            _logger.LogInformation("Notification for event {EventId} already Sent; skipping.", @event.EventId);
-            return true;
+            _logger.LogInformation("Notification for event {EventId} already recorded; skipping.", @event.EventId);
+            return;
         }
 
-        // Invoice status check: the invoice may have been cancelled, paid, or archived since the
-        // event was queued. Scoped by both invoiceId and businessId; PaymentDetails (needed for the body
-        // below) is fetched by the same query.
+        // Scoped by both invoiceId and businessId. PaymentDetails (needed for the body) comes from
+        // the same query.
         var invoice = await dbContext.Invoices
             .Where(i => i.Id == @event.InvoiceId && i.BusinessId == @event.BusinessId)
             .Select(i => new { i.Status, i.ArchivedAt, i.PaymentDetails })
             .FirstOrDefaultAsync(cancellationToken);
 
-        // A missing invoice deliberately falls through: PDF generation below fails to load it,
-        // which leaves the row as Failed.
         if (invoice is not null && (invoice.Status != InvoiceStatus.Overdue || invoice.ArchivedAt is not null))
         {
-            // No reminder for an invoice that is no longer owed. No row is created if none exists;
-            // an unfinished (Pending/Failed) one is closed out as Failed.
-            if (notification is not null)
-            {
-                notification.Status = NotificationStatus.Failed;
-                await dbContext.SaveChangesAsync(cancellationToken);
-            }
-
             _logger.LogInformation(
                 "Invoice {InvoiceId} is no longer owed (status {Status}, archived at {ArchivedAt}); " +
-                "skipping reminder for event {EventId}.",
+                "no reminder recorded for event {EventId}.",
                 @event.InvoiceId, invoice.Status, invoice.ArchivedAt, @event.EventId);
-            return true;
+            return;
         }
 
-        // Letter-format subject/body (greeting, amount due, due date, closing) per requirements.md's
-        // "Overdue reminder email content" — built from the event's own fields rather than a second
-        // database round trip, since InvoiceOverdueEvent already carries everything the template
-        // needs. PaymentDetails is the one exception: it isn't on the lightweight event, so it
-        // comes from the invoice lookup above. See InvoiceEmailContentBuilder.BuildOverdueReminder's
-        // doc comment.
-        var (subject, body) = InvoiceEmailContentBuilder.BuildOverdueReminder(
+        var (_, body) = InvoiceEmailContentBuilder.BuildOverdueReminder(
             @event.InvoiceNumber, @event.ClientName, @event.TotalAmount, @event.DueDate, invoice?.PaymentDetails);
 
-        if (notification is null)
+        // A missing invoice is recorded as Failed with no NextAttemptAt, so it is never attempted.
+        dbContext.Notifications.Add(new Notification
         {
-            // Doesn't exist yet: record intent *before* attempting PDF generation or the send.
-            notification = new Notification
-            {
-                Id = Guid.NewGuid(),
-                InvoiceId = @event.InvoiceId,
-                Status = NotificationStatus.Pending,
-                NotificationType = NotificationType.OverdueReminder,
-                Channel = "Email",
-                Message = body,
-                SourceEventId = @event.EventId
-            };
+            Id = Guid.NewGuid(),
+            InvoiceId = @event.InvoiceId,
+            NotificationType = NotificationType.OverdueReminder,
+            Status = invoice is null ? NotificationStatus.Failed : NotificationStatus.Pending,
+            Channel = "Email",
+            Message = body,
+            SourceEventId = @event.EventId,
+            AttemptCount = 0,
+            NextAttemptAt = invoice is null ? null : DateTime.UtcNow,
+            LockedUntil = null
+        });
 
-            dbContext.Notifications.Add(notification);
-            await dbContext.SaveChangesAsync(cancellationToken);
-        }
-        // else: an existing Pending row means a previous attempt crashed between recording and
-        // sending — proceed using that same row rather than inserting a second one.
-
-        bool sent;
         try
         {
-            // Same assembly (Invoice+LineItems+Client+Business) and rendering IInvoicePdfService
-            // already performs for the Send/Resend email flow — reused here rather than duplicated.
-            var pdf = await invoicePdfService.GenerateAsync(@event.InvoiceId, @event.BusinessId, cancellationToken);
-            var attachment = new EmailAttachment($"{pdf.InvoiceNumber}.pdf", pdf.Content, "application/pdf");
-
-            await emailSender.SendAsync(
-                @event.ClientEmail,
-                subject,
-                body,
-                new[] { attachment },
-                cancellationToken);
-            notification.Status = NotificationStatus.Sent;
-            notification.SentAt = DateTime.UtcNow;
-            sent = true;
+            await dbContext.SaveChangesAsync(cancellationToken);
         }
-        catch (Exception ex)
+        catch (DbUpdateException ex) when (ex.InnerException is PostgresException
         {
-            _logger.LogError(ex, "Failed to send overdue notification email for invoice {InvoiceId}.", @event.InvoiceId);
-            notification.Status = NotificationStatus.Failed;
-            sent = false;
+            SqlState: PostgresErrorCodes.UniqueViolation,
+            ConstraintName: "IX_Notifications_SourceEventId"
+        })
+        {
+            _logger.LogInformation("Notification for event {EventId} was recorded by another consumer.", @event.EventId);
         }
-
-        await dbContext.SaveChangesAsync(cancellationToken);
-        return sent;
     }
 }

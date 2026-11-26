@@ -127,6 +127,7 @@ public static class DependencyInjection
         services.Configure<KafkaSettings>(configuration.GetSection("Kafka"));
         services.AddSingleton<IEventPublisher, KafkaEventPublisher>();
         services.AddHostedService<OverdueNotificationConsumer>();
+        services.AddHostedService<OverdueReminderDispatcher>();
 
         services.AddScoped<IPdfGenerator, QuestPdfInvoiceGenerator>();
 

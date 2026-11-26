@@ -9,7 +9,8 @@ namespace InvoiceTracker.UnitTests.TestSupport;
 /// the Kafka BackgroundServices under test (which each create their own DI scope internally via
 /// <c>IServiceScopeFactory.CreateScope()</c>, exactly like production) can be unit-tested without
 /// a real Postgres — matching how <c>OverdueInvoiceScannerService</c>/<c>OutboxRelayService</c>/
-/// <c>OverdueNotificationConsumer</c> are actually wired via DI in Program.cs/DependencyInjection.cs.
+/// <c>OverdueNotificationConsumer</c>/<c>OverdueReminderDispatcher</c> are actually wired via DI in
+/// Program.cs/DependencyInjection.cs.
 /// </summary>
 public static class ScopeFactoryHelper
 {

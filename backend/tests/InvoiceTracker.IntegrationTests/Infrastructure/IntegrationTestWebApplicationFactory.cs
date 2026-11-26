@@ -23,10 +23,11 @@ namespace InvoiceTracker.IntegrationTests.Infrastructure;
 /// tests (see IntegrationTestBase for that convention).
 ///
 /// How the "no real Kafka" requirement is met:
-/// 1. All three Kafka-touching <c>IHostedService</c> registrations
+/// 1. All overdue-pipeline <c>IHostedService</c> registrations
 ///    (<c>OverdueInvoiceScannerService</c>, <c>OutboxRelayService</c> from the Api project;
-///    <c>OverdueNotificationConsumer</c> from Infrastructure) are removed entirely in
-///    <see cref="ConfigureWebHost"/> below, so none of their <c>ExecuteAsync</c> loops ever start —
+///    <c>OverdueNotificationConsumer</c>, <c>OverdueReminderDispatcher</c> from Infrastructure) are
+///    removed entirely in <see cref="ConfigureWebHost"/> below, so none of their
+///    <c>ExecuteAsync</c> loops ever start —
 ///    in particular, <c>OverdueNotificationConsumer</c>'s blocking <c>ConsumerBuilder...Build()</c>
 ///    call (made inside <c>ExecuteAsync</c>, not its constructor) never runs, so it can't spin up a
 ///    background thread trying to reach a broker that isn't there.
@@ -69,7 +70,8 @@ public class IntegrationTestWebApplicationFactory : WebApplicationFactory<Progra
         builder.ConfigureTestServices(services =>
         {
             // --- 1. No real Kafka: remove every hosted service, so OverdueInvoiceScannerService,
-            // OutboxRelayService and OverdueNotificationConsumer never start.
+            // OutboxRelayService, OverdueNotificationConsumer and OverdueReminderDispatcher never
+            // start. Tests that need a dispatcher pass invoke it directly.
             services.RemoveAll<IHostedService>();
 
             // --- 2. Belt-and-braces: replace the real Kafka producer adapter with a no-op.

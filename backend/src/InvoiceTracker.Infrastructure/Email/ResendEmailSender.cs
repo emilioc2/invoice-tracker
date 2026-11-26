@@ -1,5 +1,8 @@
+using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
+using System.Text.Json;
+using InvoiceTracker.Application.Common.Exceptions;
 using InvoiceTracker.Application.Common.Interfaces;
 using InvoiceTracker.Application.Common.Models;
 using Microsoft.Extensions.Logging;
@@ -47,7 +50,8 @@ public class ResendEmailSender : IEmailSender
         string subject,
         string body,
         IReadOnlyList<EmailAttachment> attachments,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        string? idempotencyKey = null)
     {
         var payload = new
         {
@@ -67,17 +71,53 @@ public class ResendEmailSender : IEmailSender
                     .ToArray()
         };
 
-        using var response = await _httpClient.PostAsJsonAsync(EmailsPath, payload, cancellationToken);
+        using var request = new HttpRequestMessage(HttpMethod.Post, EmailsPath)
+        {
+            Content = JsonContent.Create(payload)
+        };
+
+        if (idempotencyKey is not null)
+        {
+            request.Headers.Add("Idempotency-Key", idempotencyKey);
+        }
+
+        using var response = await _httpClient.SendAsync(request, cancellationToken);
 
         if (!response.IsSuccessStatusCode)
         {
             var responseBody = await response.Content.ReadAsStringAsync(cancellationToken);
-            throw new InvalidOperationException(
-                $"Resend request failed with status {(int)response.StatusCode}: {responseBody}");
+            var message = $"Resend request failed with status {(int)response.StatusCode}: {responseBody}";
+
+            // Resend has two idempotency 409s. concurrent_idempotent_requests is safe to retry and
+            // needs no special type; this one is not, so the caller must be able to tell it apart.
+            if (response.StatusCode == HttpStatusCode.Conflict && ErrorName(responseBody) == "invalid_idempotent_request")
+            {
+                throw new IdempotencyKeyReusedException(message);
+            }
+
+            throw new InvalidOperationException(message);
         }
 
         _logger.LogInformation(
             "[ResendEmailSender] Sent to {To} | Subject: {Subject} | Attachments: {AttachmentCount}",
             to, subject, attachments.Count);
+    }
+
+    // Resend's error body is { "statusCode", "name", "message" }.
+    private static string? ErrorName(string responseBody)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(responseBody);
+            return document.RootElement.ValueKind == JsonValueKind.Object
+                && document.RootElement.TryGetProperty("name", out var name)
+                && name.ValueKind == JsonValueKind.String
+                    ? name.GetString()
+                    : null;
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
     }
 }

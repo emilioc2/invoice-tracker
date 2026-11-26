@@ -29,7 +29,7 @@ These are authoritative. If this file conflicts with them, they win; update this
 - **Users:** the Owner (shown as "Admin" in the UI) can deactivate and reactivate Staff memberships, never their own. One Owner per business.
 - **Concurrency:** `Invoice` uses Postgres `xmin` as a shadow concurrency token; a losing write returns `409` and the UI refetches. The scanner retries a conflicting pass up to 3 times. Open question: after a `409`, saving the edit form again overwrites the other change.
 - **Outbox:** never publish to Kafka in the method that changes business data; write an `OutboxMessage` in the same transaction.
-- **Reminder idempotency:** write the `Notification` as `Pending` before sending, then `Sent`/`Failed`. Skip events already `Sent`. Send nothing if the invoice is archived or no longer `Overdue`.
+- **Overdue reminders:** the Kafka consumer only records the `Notification` (`Pending`) and commits. `OverdueReminderDispatcher` claims rows (`FOR UPDATE SKIP LOCKED`), commits the claim before sending, makes up to 5 attempts with backoff and sends a Resend `Idempotency-Key`. Never re-send a `Sent` row; send nothing if the invoice is archived or no longer `Overdue`. Kafka does not redeliver uncommitted offsets to a running consumer, so never rely on that for retries.
 - **Invoice numbers:** per business (`INV-0001`), from a locked `BusinessInvoiceCounter` row.
 
 ## Running and testing
@@ -62,15 +62,15 @@ One roadmap step at a time, in this order. Don't bundle steps.
 ## Deployment
 
 - Pushing `main` deploys the frontend automatically (Vercel).
+- Apply new migrations to the server **before** rolling out the new image.
 - Pushing `main` with backend changes publishes a new `latest` image, but the EC2 server only updates on a manual `docker compose pull && docker compose up -d`. Deploy both together when the frontend depends on a backend change.
 
 ## Roadmap (agreed with the owner)
 
-Done: cancel Overdue invoices; no reminder for cancelled, paid or archived invoices; Overdue only after the due date passes; concurrency control on `Invoice` (step 3).
+Done: cancel Overdue invoices; no reminder for cancelled, paid or archived invoices; Overdue only after the due date passes; concurrency control on `Invoice` (step 3); reminder retry (step 4).
 
 Next, in order (numbers match the full plan):
 
-4. **Reminder retry:** a `Failed` send is likely never redelivered by Kafka (from code reading, not reproduced), despite what the docs say. Make the consumer ingest only, add a dispatcher with backoff, use a Resend `Idempotency-Key`.
 5. **Multiple instances:** scanner and relay claim rows with `FOR UPDATE SKIP LOCKED`; create the topic with several partitions; share Data Protection keys; handle forwarded headers for rate limiting.
 6. **Account lockout:** login currently skips Identity lockout.
 8. **Partial payments** (before 7): payment ledger; new `PartiallyPaid` status plus badge, with `Overdue` taking priority; reminders and dashboard use the balance due; any member records payments, only the Owner voids them (which is how a Paid invoice is reverted); cancel blocked while payments exist.

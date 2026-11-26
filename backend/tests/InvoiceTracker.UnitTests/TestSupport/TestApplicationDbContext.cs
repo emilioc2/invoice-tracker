@@ -1,5 +1,6 @@
 using InvoiceTracker.Application.Common.Interfaces;
 using InvoiceTracker.Domain.Entities;
+using InvoiceTracker.Domain.Enums;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Storage;
 
@@ -61,6 +62,81 @@ public class TestApplicationDbContext : DbContext, IApplicationDbContext
 
         await SaveChangesAsync(cancellationToken);
         return counter.LastNumber;
+    }
+
+    // The three reminder methods below stand in for the production Postgres statements with plain
+    // LINQ. They have no locking or atomicity; the real SQL is covered by the integration tests.
+    public async Task<Notification?> ClaimNextDueReminderAsync(
+        DateTime now, DateTime leaseUntil, int maxAttempts, CancellationToken cancellationToken = default)
+    {
+        var row = await Notifications
+            .Where(n => n.NotificationType == NotificationType.OverdueReminder
+                && (n.Status == NotificationStatus.Pending || n.Status == NotificationStatus.Failed)
+                && n.NextAttemptAt != null && n.NextAttemptAt <= now
+                && (n.LockedUntil == null || n.LockedUntil < now)
+                && n.AttemptCount < maxAttempts)
+            .OrderBy(n => n.NextAttemptAt)
+            .FirstOrDefaultAsync(cancellationToken);
+
+        if (row is null)
+        {
+            return null;
+        }
+
+        row.Status = NotificationStatus.Pending;
+        row.LockedUntil = leaseUntil;
+        row.AttemptCount++;
+        await SaveChangesAsync(cancellationToken);
+        Entry(row).State = EntityState.Detached;
+        return row;
+    }
+
+    public async Task<bool> TryRecordReminderOutcomeAsync(
+        Guid notificationId,
+        int claimedAttemptCount,
+        NotificationStatus status,
+        DateTime? sentAt,
+        DateTime? nextAttemptAt,
+        CancellationToken cancellationToken = default)
+    {
+        var row = await Notifications.FirstOrDefaultAsync(
+            n => n.Id == notificationId
+                && n.Status != NotificationStatus.Sent
+                && n.AttemptCount == claimedAttemptCount,
+            cancellationToken);
+
+        if (row is null)
+        {
+            return false;
+        }
+
+        row.Status = status;
+        row.SentAt = sentAt;
+        row.NextAttemptAt = nextAttemptAt;
+        row.LockedUntil = null;
+        await SaveChangesAsync(cancellationToken);
+        return true;
+    }
+
+    public async Task<int> FailExpiredFinalReminderAttemptsAsync(
+        DateTime now, int maxAttempts, CancellationToken cancellationToken = default)
+    {
+        var rows = await Notifications
+            .Where(n => n.NotificationType == NotificationType.OverdueReminder
+                && n.Status == NotificationStatus.Pending
+                && n.LockedUntil < now
+                && n.AttemptCount >= maxAttempts)
+            .ToListAsync(cancellationToken);
+
+        foreach (var row in rows)
+        {
+            row.Status = NotificationStatus.Failed;
+            row.NextAttemptAt = null;
+            row.LockedUntil = null;
+        }
+
+        await SaveChangesAsync(cancellationToken);
+        return rows.Count;
     }
 
     /// <summary>

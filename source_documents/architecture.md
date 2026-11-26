@@ -10,7 +10,7 @@ Clean/layered architecture: each layer only depends inward (API → Infrastructu
 backend/
 ├── src/
 │   ├── InvoiceTracker.Domain/              # Entities, enums, domain logic — zero external dependencies
-│   │   ├── Entities/                       # Business, UserBusinessMembership, Client, Invoice, InvoiceLineItem, Notification — UserBusinessMembership replaces the former 1:1 User entity; see "Multi-business membership" below. Business and Invoice each gain a nullable `PaymentDetails` string column — see "Business payment details" below
+│   │   ├── Entities/                       # Business, UserBusinessMembership, Client, Invoice, InvoiceLineItem, Notification — UserBusinessMembership replaces the former 1:1 User entity; see "Multi-business membership" below. Business and Invoice each gain a nullable `PaymentDetails` string column — see "Business payment details" below. Notification carries `AttemptCount`, `NextAttemptAt`, `LockedUntil` — see "Kafka: overdue-notification pipeline" below
 │   │   ├── Enums/                          # InvoiceStatus (Draft/Unpaid/Paid/Overdue/Cancelled), ClientStatus (Active/Removed), UserStatus (Active/Deactivated), UserRole (Owner/Staff), NotificationType (OverdueReminder/InvoiceSent)
 │   │   └── Events/                         # InvoiceOverdueEvent (the Kafka payload's domain-side shape)
 │   ├── InvoiceTracker.Application/          # Use cases + ports (interfaces), DTOs, validation
@@ -54,7 +54,7 @@ backend/
 │   ├── InvoiceTracker.Infrastructure/        # EF Core, Identity, Kafka, Resend, QuestPDF — the adapters
 │   │   ├── Persistence/                    # ApplicationDbContext, EF entity configs, Migrations
 │   │   ├── Identity/                       # ASP.NET Core Identity wiring, JWT token generation
-│   │   ├── Messaging/                      # KafkaEventPublisher, OverdueNotificationConsumer (hosted service)
+│   │   ├── Messaging/                      # KafkaEventPublisher, OverdueNotificationConsumer and OverdueReminderDispatcher (hosted services)
 │   │   ├── Email/                          # ResendEmailSender : IEmailSender (JSON POST with base64-encoded attachments, not multipart/form-data), NoOpEmailSender : IEmailSender (logs attachment filename/size) — ResendEmailSender is used when a real Resend API key is configured (any environment); NoOpEmailSender is the fallback otherwise, including Development without a key configured
 │   │   └── Pdf/                            # QuestPdfInvoiceGenerator : IPdfGenerator
 │   └── InvoiceTracker.Api/                  # Controllers, composition root, Program.cs
@@ -234,7 +234,7 @@ Every route above that writes an existing invoice (`PUT`, `send`, `mark-paid`, `
 
 ## Kafka: overdue-notification pipeline
 
-Three hosted (`BackgroundService`) components, all running inside `InvoiceTracker.Api` (no separate deployable project) — each communicates with the others only via the database or the Kafka topic, never by direct method call, so they could be split into independent processes later with no code change beyond deployment config.
+Four hosted (`BackgroundService`) components, all running inside `InvoiceTracker.Api` (no separate deployable project) — each communicates with the others only via the database or the Kafka topic, never by direct method call, so they could be split into independent processes later with no code change beyond deployment config.
 
 ### 1. `OverdueInvoiceScannerService` — flags overdue invoices, writes an outbox entry
 
@@ -254,7 +254,7 @@ Using the transactional outbox pattern here (rather than publishing to Kafka dir
 
 **OutboxMessage entity**: `Id, Type, Payload (JSON), OccurredAt, ProcessedAt (nullable)`
 
-**Known limitation — single-instance only:** `OverdueInvoiceScannerService`'s scan-and-flip is not protected by any cross-instance mutual exclusion (no distributed/advisory lock). It assumes exactly one running instance of the API. This is consistent with the project's existing single-instance scope (one EC2 `t3.micro` running the full stack; the Kubernetes manifests are artifacts only, not a live cluster — see `requirements.md`). If the API is ever horizontally scaled, a distributed lock (or a Postgres advisory lock held for the duration of the scan) must be added around this step first — without it, two instances could race to flip and publish for the same invoice. (The `xmin` concurrency token stops two racing passes from both committing a flip for the same invoice, but it does not claim rows or divide work between instances; multi-instance support remains a later step.)
+**Known limitation — single-instance only:** `OverdueInvoiceScannerService`'s scan-and-flip is not protected by any cross-instance mutual exclusion (no distributed/advisory lock). It assumes exactly one running instance of the API. This is consistent with the project's existing single-instance scope (one EC2 `t3.micro` running the full stack; the Kubernetes manifests are artifacts only, not a live cluster — see `requirements.md`). If the API is ever horizontally scaled, a distributed lock (or a Postgres advisory lock held for the duration of the scan) must be added around this step first — without it, two instances could race to flip and publish for the same invoice. (The `xmin` concurrency token stops two racing passes from both committing a flip for the same invoice, but it does not claim rows or divide work between instances; multi-instance support for the scan remains a later step. This limitation does not apply to `OverdueReminderDispatcher`, which claims its rows — see below.)
 
 ### 2. `OutboxRelayService` — publishes outbox entries to Kafka
 
@@ -286,35 +286,71 @@ If Kafka is briefly unavailable, the relay simply retries on its next tick — t
 }
 ```
 
-The payload itself stays exactly as above — lightweight, summary fields only, no line items — even though the consumer (below) now does more with it than it used to. The PDF attachment and full invoice detail come from the consumer's own DB-backed lookup via the event's `invoiceId`/`businessId`, not from new fields added to the event. This keeps the event contract decoupled from the email template: changing the reminder's wording, or what gets attached, never requires a payload schema change or coordination with the producer side (the scanner/relay).
+The payload itself stays exactly as above — lightweight, summary fields only, no line items. `PaymentDetails`, the PDF attachment and the client's current email address come from database lookups (by the consumer and dispatcher, below), not from new fields added to the event. `clientEmail` stays in the payload but is not used as the send address. This keeps the event contract decoupled from the email template: changing the reminder's wording, or what gets attached, never requires a payload schema change or coordination with the producer side (the scanner/relay).
 
-### 4. `OverdueNotificationConsumer` — sends and records the simulated notification, crash-safely
+### 4. `OverdueNotificationConsumer` — ingests events only
 
-A naive "check if already processed, then send, then record" sequence has a gap: if the process crashes *after* sending the email but *before* recording the `Notification`, Kafka redelivers the event, the "already processed" check finds nothing, and the email is sent again. The fix is to record intent *before* the side effect, not after:
+Kafka is not a retry mechanism for reminders. An uncommitted offset is not redelivered to a running consumer (its read position has already moved on; it returns to the committed offset only after a restart or partition reassignment), and committing a later message on the same partition commits past the earlier one. So the consumer only records what must be sent, and `OverdueReminderDispatcher` (below) owns delivery and retry. The consumer never calls `IInvoicePdfService` or `IEmailSender`.
 
-Subscribed to `invoice-overdue`. For each message:
-1. Deserialize the event.
-2. Look up a `Notification` by `SourceEventId`:
-   - **Exists with `Status = Sent`:** already fully processed — log and skip (this is what handles Kafka's ordinary at-least-once redelivery after a successful run).
-   - **Exists with `Status = Pending`:** a previous attempt crashed between recording and sending — after the invoice status check below, proceed to step 3 using the existing row.
-   - **Doesn't exist:** after the invoice status check below, insert a new `Notification` row with `Status = Pending` (`InvoiceId`, `Channel = "Email"`, `Message`, `SourceEventId` = the event's `eventId`) *before* attempting to send.
+Subscribed to `invoice-overdue`, with auto-commit disabled. For each message:
 
-   **Invoice status check (is the invoice still owed?):** for every event not skipped as already `Sent`, and before inserting any row, look up the invoice's current status and `ArchivedAt`, scoped by the event's `invoiceId` and `businessId`. The invoice may have been cancelled, paid, or archived since the event was queued. An archived invoice is treated exactly like one that is no longer `Overdue`. This check belongs to the consumer only; manual Resend is unaffected.
-   - **Found, `Status` is not `Overdue` or `ArchivedAt` is set:** do not call `IInvoicePdfService.GenerateAsync` or `IEmailSender`. Do not create a `Notification` row if none exists. If a `Pending` or `Failed` row already exists for the event, leave or set it as `Failed`. Treat the message as handled, so its offset is committed.
-   - **Found, `Status` is `Overdue` and `ArchivedAt` is null:** continue as described above and in steps 3-4.
-   - **Not found:** behaviour is the same as without this check — continue, and the failed load in step 3 leaves the row as `Failed`.
-3. Load the full invoice for PDF generation: call `IInvoicePdfService.GenerateAsync(invoiceId, businessId, ct)` using the `invoiceId`/`businessId` already present on the event. This resolves Invoice+LineItems+Client+Business via the consumer's scoped `IApplicationDbContext` — the same assembly `InvoicePdfService` already performs for the Send/Resend path (see "Invoice send/resend email delivery" below). If generation itself throws (e.g. the invoice can no longer be loaded), treat it the same as a send failure in step 4 — update the row to `Status = Failed` rather than leaving it `Pending` indefinitely.
-4. Build the subject/body (see "Overdue reminder email content" below) and call `IEmailSender.SendAsync(client.Email, subject, body, [pdfAttachment], ct)` (the `ResendEmailSender` adapter). On success, update the row to `Status = Sent`, `SentAt = now`. On failure, update to `Status = Failed` (visible in the Notifications list; not automatically retried beyond Kafka's own redelivery of the underlying event).
+1. Deserialize the event. **Unparseable:** log and commit the offset.
+2. Look up a `Notification` by `SourceEventId` = the event's `eventId`. **Exists, in any status:** nothing to do; commit.
+3. Look up the invoice's `Status`, `ArchivedAt` and `PaymentDetails`, scoped by the event's `invoiceId` and `businessId`:
+
+| Invoice | Row inserted | Offset |
+|---|---|---|
+| Found, `Overdue`, `ArchivedAt` null (still owed) | `NotificationType = OverdueReminder`, `Status = Pending`, `Channel = "Email"`, `Message` = reminder body built now, `AttemptCount = 0`, `NextAttemptAt = now`, `LockedUntil = null` | Commit after the insert is saved |
+| Found, not `Overdue` or `ArchivedAt` set (not owed) | None | Commit |
+| Not found | As for "still owed", but `Status = Failed` and `NextAttemptAt = null` (never retried) | Commit after the insert is saved |
+
+4. **Unique violation on `SourceEventId`** (another consumer inserted the same event first): nothing to do; commit.
+5. **Any other failure while ingesting** (e.g. database unavailable): do not commit; seek the consumer back to this message's offset and retry after 5 seconds. The loop does not move on to a later offset on that partition first, so the event is never skipped.
+
+### 5. `OverdueReminderDispatcher` — sends reminders, with retry
+
+A `BackgroundService` that polls on a configurable interval (`Reminders:DispatchIntervalSeconds`, default 15). It handles only `NotificationType = OverdueReminder`; `InvoiceSent` rows are never selected or changed.
+
+**Claim.** A row is eligible when all of these hold:
+
+- `NotificationType = OverdueReminder`
+- `Status` is `Pending` or `Failed`
+- `NextAttemptAt` is not null and `<= now`
+- `LockedUntil` is null or `< now`
+- `AttemptCount < 5`
+
+Claiming sets `Status = Pending`, `LockedUntil = now + 5 minutes` and `AttemptCount + 1`, and leaves `NextAttemptAt` unchanged, so that a crashed attempt becomes eligible again when its lease expires. Selecting and claiming is atomic: two instances never claim the same row in the same claim. Use `FOR UPDATE SKIP LOCKED` (or an equivalent) exposed through a method on `IApplicationDbContext`, so no PostgreSQL-specific SQL leaks into the dispatcher. The claim is **committed before** anything is sent, preserving Pending-before-send. A claim should take no more rows than can be attempted within the lease.
+
+**Send.** For each claimed row:
+
+1. Check the invoice is still owed (found, `Overdue`, `ArchivedAt` null), scoped by the invoice's business. The event is no longer available here: the business is resolved from the row's `InvoiceId`. If not owed: `Status = Failed`, `NextAttemptAt = null`; no PDF, no email.
+2. Generate the PDF with `IInvoicePdfService.GenerateAsync(invoiceId, businessId, ct)`.
+3. Call `IEmailSender` with the client's **current** email address, subject `Invoice {number} is overdue`, the stored `Message` as the body (not rebuilt), the PDF, and idempotency key `overdue-reminder/{SourceEventId}/{recipientHash}`, where `recipientHash` is a short hash of the recipient address used for this attempt. The hash must be stable across processes and restarts (e.g. a truncated SHA-256, not `string.GetHashCode()`). Attempts to the same address share a key; a corrected address gets a new key, so it does not block the retry.
+4. Record the outcome and set `LockedUntil = null`. The write is conditional: it applies only if the row's `Status` is not `Sent` **and** its `AttemptCount` still equals the value set by this attempt's claim, checked atomically with the update. Otherwise nothing is written, so a slow attempt whose lease expired cannot overwrite a newer claim or a `Sent` result. This covers every outcome of an attempt, including "not owed" in step 1.
+
+| Outcome | `Status` | `NextAttemptAt` |
+|---|---|---|
+| Accepted by the provider | `Sent` (`SentAt = now`) | null |
+| Failure (including PDF generation, and Resend `409 concurrent_idempotent_requests`), attempts 1-4 | `Failed` | now + 1 min, 5 min, 30 min, 2 h after attempt 1, 2, 3, 4 |
+| Failure, attempt 5 | `Failed` | null |
+| Resend `409 invalid_idempotent_request` (key reused with a different payload) | `Failed`, logged | null, so no possible duplicate is sent |
+
+**Expired final attempt.** A `Pending` `OverdueReminder` row whose lease has expired with `AttemptCount >= 5` (the process stopped during the fifth attempt) is set to `Failed` with `NextAttemptAt = null` and `LockedUntil = null`.
+
+**Idempotency.** The `Pending` claim records intent before the send, but cannot by itself tell whether a crashed attempt reached the provider. Duplicate protection for retries is the Resend `Idempotency-Key`, which Resend keeps for 24 hours; the schedule above (under 3 hours in total) stays within that window while the dispatcher is running. After an outage longer than 24 hours a retry is not protected.
+
+**Deterministic payload.** Resend compares the payload sent under a reused key, so it should be identical across attempts where practical: the body is stored once; the PDF must not embed anything that varies between renders — set `QuestPdfInvoiceGenerator`'s document metadata (creation and modification dates) to fixed values derived from the invoice rather than the current time. Line item ordering is unchanged. A change of recipient address produces a new key. Any other change to the payload between attempts to the same address (for example to the data printed on the PDF) may end in `409 invalid_idempotent_request`.
+
+**Existing data.** The migration adds `AttemptCount` (`int`, non-null, default 0), `NextAttemptAt` (nullable) and `LockedUntil` (nullable) to `Notifications`. The same change makes `Notifications.Message` unbounded `text` (previously limited to 2000 characters): a reminder body that includes long `PaymentDetails` could otherwise fail to save, and ingest would retry that event forever. **Known limit:** existing `Pending` and `Failed` reminder rows are left as they are. They keep `NextAttemptAt = null`, are never retried automatically, and a redelivered event for them changes nothing. Manual Send/Resend is unchanged. No API route, DTO or UI change.
 
 **Overdue reminder email content:** today's bare one-line message (`"Invoice {number} for {client} is overdue (due {date}, total {amount})."`, no greeting, no attachment) is replaced with a proper letter, structured the same way as the Send/Resend invoice email — greeting, body content, closing — but worded for an overdue reminder rather than "here's your invoice":
 
 - Subject: `Invoice {number} is overdue`
 - Body: `Dear {client},\n\nThis is a reminder that invoice {number} is now overdue.\n\nAmount due: {total}\nDue date: {date}\n\nPlease arrange payment as soon as possible. A copy of the invoice is attached for your reference.\n\nThank you.`
-- Attachment: the invoice PDF from step 3, same as the Send/Resend flow's `pdfAttachment`.
+- Attachment: the invoice PDF generated by the dispatcher, same as the Send/Resend flow's `pdfAttachment`.
+- The body is built by the consumer at ingest (from the event's fields plus the invoice's `PaymentDetails`) and stored in `Notification.Message`; the subject is derived at send time.
 
 Whether this is added as a new method on the existing `InvoiceEmailContentBuilder` (e.g. `BuildOverdueReminder(...)` alongside its Send/Resend method) or a small sibling builder is an implementation detail left to the developer's judgment — either way, the overdue and Send/Resend templates should stay visibly related (same greeting/closing conventions, same construction from Invoice+LineItems+Client+Business) so a future wording change to one doesn't quietly drift from the other.
-
-Because the `Pending` row is written *before* the send is attempted, a crash can only ever leave a `Pending` row behind to retry — it can never produce a second `Sent` row for the same `SourceEventId`.
 
 ### Kafka topic configuration
 
@@ -322,17 +358,19 @@ Single-broker KRaft mode (no Zookeeper container) given this runs on one small V
 
 ## Invoice send/resend email delivery
 
-Unlike the overdue-reminder pipeline, invoice Send and Resend are **foreground, user-initiated actions**, so they skip the outbox+Kafka pattern and call `IEmailSender.SendAsync(...)` directly from the command handler — the same pattern already used by `ForgotPasswordCommandHandler`/`CreateStaffUserCommandHandler`. Outbox+Kafka's crash-safety machinery exists to make an *unattended background job* (the overdue scanner) safe; here, a failure surfaces synchronously to the user, who can just retry (via Resend), so the added complexity isn't justified.
+Unlike the overdue-reminder pipeline, invoice Send and Resend are **foreground, user-initiated actions**, so they skip the outbox+Kafka pattern and call `IEmailSender.SendAsync(...)` directly from the command handler — the same pattern already used by `ForgotPasswordCommandHandler`/`CreateStaffUserCommandHandler`. Outbox+Kafka's crash-safety machinery exists to make an *unattended background job* (the overdue scanner) safe; here, a failure surfaces synchronously to the user, who can just retry (via Resend), so the added complexity isn't justified. `InvoiceSent` rows keep `NextAttemptAt = null` and are never picked up by `OverdueReminderDispatcher`.
 
 **`IEmailSender` interface change:**
 ```csharp
 public interface IEmailSender
 {
-    Task<bool> SendAsync(string to, string subject, string body, IReadOnlyList<EmailAttachment> attachments, CancellationToken ct);
+    // A failed send throws.
+    Task SendAsync(string to, string subject, string body, IReadOnlyList<EmailAttachment> attachments, CancellationToken ct, string? idempotencyKey = null);
 }
 
 public record EmailAttachment(string FileName, byte[] Content, string ContentType);
 ```
+Only `OverdueReminderDispatcher` passes `idempotencyKey`; `ResendEmailSender` sends it as the `Idempotency-Key` HTTP header, and `NoOpEmailSender` ignores it. A `409 invalid_idempotent_request` response must be distinguishable by the caller from other failures (e.g. a dedicated exception type), because the dispatcher does not retry it.
 Existing callers with no attachment (`ForgotPasswordCommandHandler`, `CreateStaffUserCommandHandler`) pass `Array.Empty<EmailAttachment>()`. `ResendEmailSender` sends attachments as base64-encoded content in the same JSON payload as the rest of the message — simpler than a multipart upload; `NoOpEmailSender` logs each attachment's filename and byte count instead of sending; any test double implementing `IEmailSender` needs the new parameter.
 
 **`IInvoicePdfService` (new, Application-layer):**
@@ -342,7 +380,7 @@ public interface IInvoicePdfService
     Task<byte[]> GenerateAsync(Guid invoiceId, Guid businessId, CancellationToken ct);
 }
 ```
-Implemented in `Application/Common/Services/` (not Infrastructure — it only orchestrates `IApplicationDbContext` for the Invoice+LineItems+Client+Business assembly query and `IPdfGenerator` for rendering, both of which are already Application-layer-visible dependencies). `GetInvoicePdfQueryHandler`, `SendInvoiceCommandHandler`, and `ResendInvoiceEmailCommandHandler` all depend on this instead of each assembling the query themselves.
+Implemented in `Application/Common/Services/` (not Infrastructure — it only orchestrates `IApplicationDbContext` for the Invoice+LineItems+Client+Business assembly query and `IPdfGenerator` for rendering, both of which are already Application-layer-visible dependencies). `GetInvoicePdfQueryHandler`, `SendInvoiceCommandHandler`, `ResendInvoiceEmailCommandHandler`, and `OverdueReminderDispatcher` all depend on this instead of each assembling the query themselves.
 
 **`SendInvoiceCommandHandler` sequence (replaces the plain status-flip):**
 1. Load the invoice (`BusinessId`-scoped), call `Invoice.TransitionTo(InvoiceStatus.Unpaid)` (sets `IssueDate = now` as already specified), save. This is the transition proper — if it fails (e.g. invoice not in `Draft`, or the save loses a concurrency conflict, which returns `409`), the whole command fails, and nothing below runs: no `Notification` row and no email.
@@ -510,10 +548,26 @@ Pure domain/application logic, no database, no network:
 - Invoice numbering format — `INV-0001` → `INV-0002` sequencing logic in isolation (concurrency-safety is covered at the integration level, below)
 - FluentValidation validators — e.g. `CreateInvoiceCommandValidator` rejects empty line items, negative quantity/price, missing `ClientId`
 - Command handlers — using EF Core's in-memory provider (fast, no real Postgres) rather than mocking `DbContext` directly: e.g. `MarkInvoicePaidCommandHandler` throws for an invoice not in `Unpaid`/`Overdue`
-- Kafka pipeline components tested in isolation: `OverdueInvoiceScannerService`, `OutboxRelayService`, and `OverdueNotificationConsumer` each get unit tests against a mocked `IEventPublisher`/`IEmailSender` — no real Kafka broker in the test suite. For the consumer specifically: a case where no `Notification` exists (inserts `Pending`, sends, updates to `Sent`), a case where one exists as `Sent` (skips, never calls `IEmailSender`), and a case where one exists as `Pending` (retries the send using the existing row) — this last case is what proves the crash-safety design actually holds. Now that the consumer also attaches the invoice PDF and sends a letter-format body, these same three cases need extending (not just asserting `SendAsync` was called): assert `IInvoicePdfService.GenerateAsync` is invoked with the event's `invoiceId`/`businessId` and its result is passed through as the email's attachment, and assert the subject/body match the overdue reminder template (greeting, amount due, due date, closing) rather than the old one-line message. Add a further case covering `IInvoicePdfService.GenerateAsync` throwing (e.g. invoice no longer loadable) — that should land the `Notification` row as `Failed`, not left `Pending`. The send cases above require the invoice to be `Overdue` and not archived. Add cases for the invoice status check: for an invoice found in a non-`Overdue` status (e.g. `Cancelled`, `Paid`), or archived (`ArchivedAt` set) while still `Overdue`, neither `IInvoicePdfService.GenerateAsync` nor `IEmailSender` is called and the message is treated as handled (offset committed); with no existing row, none is created; with an existing `Pending` or `Failed` row, it ends up `Failed`. An invoice that cannot be found still ends with the row as `Failed`. The status lookup is scoped by both the event's `invoiceId` and `businessId`. End-to-end confidence that the full chain works together comes from manual verification against the real `docker-compose` stack, not an automated test.
+- Kafka pipeline components tested in isolation: `OverdueInvoiceScannerService`, `OutboxRelayService`, `OverdueNotificationConsumer`, and `OverdueReminderDispatcher` each get unit tests against mocked dependencies (`IEventPublisher`/`IEmailSender`/`IInvoicePdfService`) — no real Kafka broker in the test suite. End-to-end confidence that the full chain works together comes from manual verification against the real `docker-compose` stack, not an automated test.
+- `OverdueNotificationConsumer` (ingest only; `IEmailSender` and `IInvoicePdfService` are never called):
+  - a new event for an owed invoice inserts one `OverdueReminder` row (`Pending`, `AttemptCount = 0`, `NextAttemptAt` set, `Message` = the reminder template with greeting, amount due, due date, closing) and commits
+  - an existing row in each status (`Pending`, `Sent`, `Failed`) is left unchanged and the offset is committed; a unique-violation race is committed
+  - a not-owed invoice (`Cancelled`, `Paid`, or archived while `Overdue`) creates no row and commits; an existing row is not changed
+  - an invoice that cannot be found yields a `Failed` row with `NextAttemptAt` null and commits; an unparseable message commits
+  - the lookup is scoped by both `invoiceId` and `businessId`
+  - an ingest failure (e.g. save throws) does not commit, seeks back to the same offset, waits 5 seconds, and the same message succeeds on retry
+- `OverdueReminderDispatcher` (claiming faked; its real behaviour is covered by integration tests):
+  - success sends to the client's current email with the expected subject, the stored body, the PDF and key `overdue-reminder/{SourceEventId}/{recipientHash}`, then records `Sent`, `SentAt`, `NextAttemptAt` and `LockedUntil` null
+  - failures after attempts 1-4 schedule 1 min, 5 min, 30 min and 2 h (using a controllable clock); attempt 5 leaves `NextAttemptAt` null
+  - PDF generation throwing is a failed attempt, not left `Pending`
+  - a not-owed or missing invoice ends `Failed` with no retry, and neither PDF generation nor send is called
+  - `concurrent_idempotent_requests` is rescheduled; `invalid_idempotent_request` ends `Failed` with no retry
+  - an expired `Pending` row with 5 attempts used becomes `Failed`
+  - the key is the same for repeated attempts to one address and differs after the client's email changes
+- Payload determinism: rendering the same unchanged invoice twice, at different times, yields identical PDF bytes
 - `SendInvoiceCommandHandler`: status transition still succeeds and persists when `IEmailSender` throws/returns failure; `Notification` recorded as `Sent` on success and `Failed` on failure, in both cases `NotificationType = InvoiceSent`
 - `ResendInvoiceEmailCommandHandler`: rejects a `Draft` invoice with no side effects; succeeds for `Unpaid`/`Overdue`/`Paid`/`Cancelled` without mutating invoice status; records a new `Notification` with a fresh `SourceEventId` each call
-- `ResendEmailSender`: builds a correct JSON request with base64-encoded attachments when present (against a fake `HttpMessageHandler`, no real Resend call)
+- `ResendEmailSender`: builds a correct JSON request with base64-encoded attachments when present (against a fake `HttpMessageHandler`, no real Resend call); sends the `Idempotency-Key` header only when a key is supplied; surfaces `409 invalid_idempotent_request` distinctly from `409 concurrent_idempotent_requests` and other failures
 - `ChangePasswordCommandHandler`: resolves the caller via `ICurrentUserService` (never a client-supplied id), sets the new password without a current-password check, and clears `MustChangePassword` to `false` on success; `ChangePasswordCommandValidator` enforces the same shared `PasswordRules()` used by `RegisterCommandValidator`/`ResetPasswordCommandValidator`
 - `GetBusinessProfileQueryHandler` / `UpdatePaymentDetailsCommandHandler`: both resolve the business via `ICurrentUserService.BusinessId`; `UpdatePaymentDetailsCommandHandler` writes the submitted value (including setting it back to `null`) with no role check performed
 - `CreateInvoiceCommandHandler`: `PaymentDetails` is snapshotted from the business's current `Business.PaymentDetails` when the create request supplies no override; an explicit override in the request is used instead of the business default; the snapshotted/overridden value is unaffected by a later change to `Business.PaymentDetails`
@@ -534,6 +588,14 @@ Full HTTP pipeline, real database, real migrations:
   - a losing send calls `IEmailSender` zero times and creates no `Notification` row
   - a scanner pass whose save conflicts commits no status changes and no `OutboxMessage` rows from that attempt; the retry leaves an invoice marked `Paid` in the meantime as `Paid` with no outbox row, and still flags the other eligible invoices
   - a scanner pass that conflicts on every attempt stops at the retry limit and commits nothing
+- Reminder dispatch (real Postgres; fake `IEmailSender`; claiming and passes invoked directly rather than by timing):
+  - concurrent claims from separate `DbContext`s never return the same row; a row locked by one open claim is skipped, not waited on, by the other
+  - only eligible rows are claimed: not `Sent`, not `InvoiceSent`, not `NextAttemptAt` null or in the future, not under a live lease, not at 5 attempts
+  - a claim is committed (visible to another connection as `Pending`, incremented, leased) before `IEmailSender` is called
+  - an expired lease is reclaimed; a failed reminder is retried once due and ends `Sent`
+  - the migration leaves existing rows with `AttemptCount = 0` and `NextAttemptAt` null, and they are never claimed
+  - an outcome write is discarded when the row is already `Sent`, or when `AttemptCount` has moved past that attempt's claim
+  - a `Notification` with a `Message` longer than 2000 characters saves
 - Role-based authorization — Staff attempting `POST /api/users` → `403`; Owner succeeds; Owner attempting to deactivate their own account → `400`; Owner reactivating a previously deactivated Staff user succeeds and the user can log in again
 - Dashboard summary — seed invoices across statuses, assert the numbers match
 - PDF export — response is a valid PDF (content-type + `%PDF` magic bytes), not a visual/content assertion
@@ -573,7 +635,7 @@ The actual `README.md`, written once implementation starts, will cover:
 8. Database migrations — how they're applied (auto-applied on container startup, or manual `dotnet ef database update`)
 9. Deployment — Vercel's git-integration for the frontend; GitHub Actions building/pushing the API image to GHCR, then how it's rolled out on the EC2 instance; note on the Kubernetes manifests being present but not live
 10. CI/CD — what the GitHub Actions pipeline actually runs
-11. **Design decisions & trade-offs** — the most important section: clean architecture + CQRS/MediatR, JWT+Identity over cookie auth, transactional outbox for Kafka publishing, KRaft mode Kafka, the Resend sandbox-mode delivery limitation, the `t3.micro` RAM trade-off and mitigations, why K8s manifests aren't live, Draft-only invoice editing, centralized status transitions (`TransitionTo`) applied consistently across Invoice/Client/User, soft-delete via `Status`/`ArchivedAt` over hard delete, per-business invoice numbering under concurrency, idempotent Kafka consumption via `SourceEventId`
+11. **Design decisions & trade-offs** — the most important section: clean architecture + CQRS/MediatR, JWT+Identity over cookie auth, transactional outbox for Kafka publishing, database-driven reminder retry rather than Kafka redelivery, KRaft mode Kafka, the Resend sandbox-mode delivery limitation, the `t3.micro` RAM trade-off and mitigations, why K8s manifests aren't live, Draft-only invoice editing, centralized status transitions (`TransitionTo`) applied consistently across Invoice/Client/User, soft-delete via `Status`/`ArchivedAt` over hard delete, per-business invoice numbering under concurrency, idempotent Kafka consumption via `SourceEventId`, duplicate-send protection via the Resend `Idempotency-Key`
 12. Known limitations / possible future work — ties back to `requirements.md`'s out-of-scope list
 13. Folder structure overview (brief, linking back to this document)
 

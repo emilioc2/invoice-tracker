@@ -43,7 +43,14 @@ public class QuestPdfInvoiceGenerator : IPdfGenerator
             });
         });
 
-        var bytes = document.GeneratePdf();
+        // QuestPDF otherwise stamps the render time into the file. Retried reminder emails reuse an
+        // idempotency key, so the same unchanged invoice must render to the same bytes.
+        var createdAt = new DateTimeOffset(DateTime.SpecifyKind(invoice.CreatedAtDate, DateTimeKind.Utc));
+        var modifiedAt = new DateTimeOffset(DateTime.SpecifyKind(invoice.IssueDate ?? invoice.CreatedAtDate, DateTimeKind.Utc));
+
+        var bytes = document
+            .WithMetadata(new DocumentMetadata { CreationDate = createdAt, ModifiedDate = modifiedAt })
+            .GeneratePdf();
         return Task.FromResult(bytes);
     }
 

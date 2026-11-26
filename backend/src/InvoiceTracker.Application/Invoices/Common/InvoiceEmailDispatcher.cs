@@ -13,7 +13,7 @@ namespace InvoiceTracker.Application.Invoices.Common;
 /// — factored out here so the two can never drift apart. Per CLAUDE.md's idempotency rule, the
 /// Notification row is always written as <see cref="NotificationStatus.Pending"/> *before*
 /// <see cref="IEmailSender.SendAsync"/> is ever called, and a thrown exception (not a returned
-/// <c>false</c>, per this codebase's convention — see <c>OverdueNotificationConsumer</c>) is what
+/// <c>false</c>, per this codebase's convention — see <see cref="IEmailSender"/>) is what
 /// signals failure.
 /// </summary>
 public static class InvoiceEmailDispatcher

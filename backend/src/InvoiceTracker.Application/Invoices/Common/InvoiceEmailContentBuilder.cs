@@ -8,7 +8,7 @@ namespace InvoiceTracker.Application.Invoices.Common;
 /// <see cref="Build"/> for the invoice-copy email sent on Send and re-sent (identically) on Resend
 /// — shared by <c>SendInvoiceCommandHandler</c> and <c>ResendInvoiceEmailCommandHandler</c> so the
 /// two can never drift out of sync — and <see cref="BuildOverdueReminder"/> for the automatic,
-/// Kafka-driven overdue reminder sent by <c>OverdueNotificationConsumer</c>. Per requirements.md's
+/// Kafka-driven overdue reminder sent by <c>OverdueReminderDispatcher</c>. Per requirements.md's
 /// "Invoice email delivery"/"Overdue reminder email content" sections, both bodies carry the
 /// invoice number, amount, and due date and follow the same greeting/closing conventions — only the
 /// framing differs ("here's your invoice" vs. "payment is late") — so keeping both methods in this
@@ -33,27 +33,21 @@ public static class InvoiceEmailContentBuilder
     }
 
     /// <summary>
-    /// Builds the subject/body for the automatic, Kafka-driven overdue reminder email sent by
-    /// <c>OverdueNotificationConsumer</c>. Deliberately structured the same way as <see cref="Build"/>
-    /// above — greeting, amount due, due date, closing — but worded for "payment is late" rather
-    /// than "here's a copy of your invoice", per requirements.md's "Overdue reminder email content"
-    /// section. Kept right alongside <see cref="Build"/> in this same file so a future wording
-    /// change to one template can't silently drift from the other.
+    /// Builds the subject/body for the automatic, Kafka-driven overdue reminder.
+    /// <c>OverdueNotificationConsumer</c> builds the body when it ingests the event and stores it in
+    /// <c>Notification.Message</c>; <c>OverdueReminderDispatcher</c> sends that stored body, with the
+    /// invoice PDF attached. Deliberately structured the same way as <see cref="Build"/> above —
+    /// greeting, amount due, due date, closing — but worded for "payment is late", per
+    /// requirements.md's "Overdue reminder email content" section.
     ///
-    /// Takes primitive fields (invoice number, client name, total, due date) rather than
-    /// <c>Invoice</c>/<c>Client</c> entities like <see cref="Build"/> does: the consumer already has
-    /// all of these on the <c>InvoiceOverdueEvent</c> it's processing (the event is deliberately a
-    /// lightweight invoice/client summary, per architecture.md), so there is no need for it to issue
-    /// a second database query just to re-fetch the same values as domain entities before calling
-    /// this builder. The invoice PDF attachment is still sourced from the database, via
-    /// <c>IInvoicePdfService.GenerateAsync</c>, by the consumer itself. <paramref name="paymentDetails"/>
-    /// is the one exception: it isn't on <c>InvoiceOverdueEvent</c> (the event stays lightweight, per
-    /// architecture.md), so the consumer fetches it with its own small query before calling this.
+    /// Takes primitive fields because the consumer already has them on the lightweight
+    /// <c>InvoiceOverdueEvent</c>. <paramref name="paymentDetails"/> is the one exception: it isn't
+    /// on the event, so the consumer fetches it from the invoice.
     /// </summary>
     public static (string Subject, string Body) BuildOverdueReminder(
         string invoiceNumber, string clientName, decimal totalAmount, DateTime dueDate, string? paymentDetails = null)
     {
-        var subject = $"Invoice {invoiceNumber} is overdue";
+        var subject = OverdueReminderSubject(invoiceNumber);
 
         var body =
             $"Dear {clientName},\n\n" +
@@ -66,6 +60,12 @@ public static class InvoiceEmailContentBuilder
 
         return (subject, body);
     }
+
+    /// <summary>
+    /// Separate from <see cref="BuildOverdueReminder"/> because the body is stored when the event
+    /// is ingested, while the subject is derived at send time.
+    /// </summary>
+    public static string OverdueReminderSubject(string invoiceNumber) => $"Invoice {invoiceNumber} is overdue";
 
     /// <summary>
     /// Shared helper for both templates above: a single "Payment details: ..." line, placed with

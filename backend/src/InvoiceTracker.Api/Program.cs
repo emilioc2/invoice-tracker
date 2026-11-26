@@ -70,8 +70,8 @@ builder.Services.AddCors(options =>
     });
 });
 
-// The other half of the Kafka pipeline (KafkaEventPublisher, OverdueNotificationConsumer) is
-// registered inside AddInfrastructure, since those are Infrastructure-layer adapters. These two
+// The rest of the overdue pipeline (KafkaEventPublisher, OverdueNotificationConsumer,
+// OverdueReminderDispatcher) is registered inside AddInfrastructure. These two
 // live in the Api project itself (see architecture.md's folder layout) because they only depend
 // on IApplicationDbContext/IEventPublisher, not on Kafka directly.
 builder.Services.AddHostedService<OverdueInvoiceScannerService>();

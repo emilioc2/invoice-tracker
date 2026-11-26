@@ -29,11 +29,17 @@ public class NotificationConfiguration : IEntityTypeConfiguration<Notification>
             .IsRequired()
             .HasMaxLength(50);
 
+        // Unbounded: an overdue reminder's body embeds free-text client name and payment details.
         builder.Property(n => n.Message)
             .IsRequired()
-            .HasMaxLength(2000);
+            .HasColumnType("text");
 
         builder.HasIndex(n => n.InvoiceId);
+
+        // Supports OverdueReminderDispatcher's polling. Partial: finished and manually sent rows
+        // have no NextAttemptAt, so the index only holds rows that still have work outstanding.
+        builder.HasIndex(n => n.NextAttemptAt)
+            .HasFilter("\"NextAttemptAt\" IS NOT NULL");
 
         // Used for Kafka idempotency — a SourceEventId is processed at most once.
         builder.HasIndex(n => n.SourceEventId)

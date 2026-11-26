@@ -1,6 +1,7 @@
 using System.Net;
 using System.Text.Json;
 using FluentAssertions;
+using InvoiceTracker.Application.Common.Exceptions;
 using InvoiceTracker.Application.Common.Models;
 using InvoiceTracker.Infrastructure.Email;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -26,6 +27,7 @@ public class ResendEmailSenderTests
         public HttpRequestMessage? CapturedRequest { get; private set; }
         public JsonElement CapturedBody { get; private set; }
         public HttpStatusCode ResponseStatusCode { get; set; } = HttpStatusCode.OK;
+        public string ResponseBody { get; set; } = string.Empty;
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
@@ -37,7 +39,7 @@ public class ResendEmailSenderTests
                 CapturedBody = JsonSerializer.Deserialize<JsonElement>(json);
             }
 
-            return new HttpResponseMessage(ResponseStatusCode);
+            return new HttpResponseMessage(ResponseStatusCode) { Content = new StringContent(ResponseBody) };
         }
     }
 
@@ -129,5 +131,51 @@ public class ResendEmailSenderTests
         var act = () => sender.SendAsync("client@example.com", "Subject", "Body", Array.Empty<EmailAttachment>(), CancellationToken.None);
 
         await act.Should().ThrowAsync<InvalidOperationException>();
+    }
+
+    [Fact]
+    public async Task IdempotencyKey_IsSentAsAHeader_OnlyWhenSupplied()
+    {
+        var handler = new RecordingHandler();
+        var sender = CreateSender(handler);
+
+        await sender.SendAsync("client@example.com", "Subject", "Body", Array.Empty<EmailAttachment>(), CancellationToken.None);
+        handler.CapturedRequest!.Headers.Contains("Idempotency-Key").Should().BeFalse();
+
+        await sender.SendAsync(
+            "client@example.com", "Subject", "Body", Array.Empty<EmailAttachment>(), CancellationToken.None,
+            "overdue-reminder/abc/123");
+        handler.CapturedRequest!.Headers.GetValues("Idempotency-Key").Should().Equal("overdue-reminder/abc/123");
+    }
+
+    [Fact]
+    public async Task InvalidIdempotentRequest_ThrowsADistinctException()
+    {
+        var handler = new RecordingHandler
+        {
+            ResponseStatusCode = HttpStatusCode.Conflict,
+            ResponseBody = """{"statusCode":409,"name":"invalid_idempotent_request","message":"Different payload."}"""
+        };
+
+        var act = () => CreateSender(handler).SendAsync(
+            "client@example.com", "Subject", "Body", Array.Empty<EmailAttachment>(), CancellationToken.None, "key");
+
+        await act.Should().ThrowAsync<IdempotencyKeyReusedException>();
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.Conflict, """{"statusCode":409,"name":"concurrent_idempotent_requests","message":"In progress."}""")]
+    [InlineData(HttpStatusCode.Conflict, """{"statusCode":409,"name":"resource_locked","message":"Locked."}""")]
+    [InlineData(HttpStatusCode.Conflict, "not json")]
+    [InlineData(HttpStatusCode.Conflict, "[]")]
+    [InlineData(HttpStatusCode.TooManyRequests, """{"statusCode":429,"name":"rate_limit_exceeded","message":"Slow down."}""")]
+    public async Task OtherFailures_ThrowTheOrdinaryException(HttpStatusCode status, string body)
+    {
+        var handler = new RecordingHandler { ResponseStatusCode = status, ResponseBody = body };
+
+        var act = () => CreateSender(handler).SendAsync(
+            "client@example.com", "Subject", "Body", Array.Empty<EmailAttachment>(), CancellationToken.None, "key");
+
+        await act.Should().ThrowExactlyAsync<InvalidOperationException>();
     }
 }

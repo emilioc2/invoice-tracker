@@ -1,5 +1,6 @@
 using InvoiceTracker.Application.Common.Interfaces;
 using InvoiceTracker.Domain.Entities;
+using InvoiceTracker.Domain.Enums;
 using InvoiceTracker.Infrastructure.Identity;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Identity.EntityFrameworkCore;
@@ -57,6 +58,77 @@ public class ApplicationDbContext : IdentityDbContext<ApplicationUser, IdentityR
              """).ToListAsync(cancellationToken);
 
         return results.Single();
+    }
+
+    public async Task<Notification?> ClaimNextDueReminderAsync(
+        DateTime now, DateTime leaseUntil, int maxAttempts, CancellationToken cancellationToken = default)
+    {
+        // One statement, so selecting and claiming are atomic and (with no ambient transaction)
+        // committed on return. SKIP LOCKED passes over a row another claim holds. The scalar
+        // subquery is evaluated once, so at most one row is updated.
+        var claimed = await Notifications
+            .FromSql(
+                $"""
+                 UPDATE "Notifications"
+                 SET "Status" = {nameof(NotificationStatus.Pending)},
+                     "LockedUntil" = {leaseUntil},
+                     "AttemptCount" = "AttemptCount" + 1
+                 WHERE "Id" = (
+                     SELECT "Id" FROM "Notifications"
+                     WHERE "NotificationType" = {nameof(NotificationType.OverdueReminder)}
+                       AND "Status" IN ({nameof(NotificationStatus.Pending)}, {nameof(NotificationStatus.Failed)})
+                       AND "NextAttemptAt" IS NOT NULL
+                       AND "NextAttemptAt" <= {now}
+                       AND ("LockedUntil" IS NULL OR "LockedUntil" < {now})
+                       AND "AttemptCount" < {maxAttempts}
+                     ORDER BY "NextAttemptAt"
+                     LIMIT 1
+                     FOR UPDATE SKIP LOCKED)
+                 RETURNING *
+                 """)
+            .AsNoTracking()
+            .ToListAsync(cancellationToken);
+
+        return claimed.SingleOrDefault();
+    }
+
+    public async Task<bool> TryRecordReminderOutcomeAsync(
+        Guid notificationId,
+        int claimedAttemptCount,
+        NotificationStatus status,
+        DateTime? sentAt,
+        DateTime? nextAttemptAt,
+        CancellationToken cancellationToken = default)
+    {
+        var updated = await Notifications
+            .Where(n => n.Id == notificationId
+                && n.Status != NotificationStatus.Sent
+                && n.AttemptCount == claimedAttemptCount)
+            .ExecuteUpdateAsync(
+                setters => setters
+                    .SetProperty(n => n.Status, status)
+                    .SetProperty(n => n.SentAt, sentAt)
+                    .SetProperty(n => n.NextAttemptAt, nextAttemptAt)
+                    .SetProperty(n => n.LockedUntil, (DateTime?)null),
+                cancellationToken);
+
+        return updated > 0;
+    }
+
+    public Task<int> FailExpiredFinalReminderAttemptsAsync(
+        DateTime now, int maxAttempts, CancellationToken cancellationToken = default)
+    {
+        return Notifications
+            .Where(n => n.NotificationType == NotificationType.OverdueReminder
+                && n.Status == NotificationStatus.Pending
+                && n.LockedUntil < now
+                && n.AttemptCount >= maxAttempts)
+            .ExecuteUpdateAsync(
+                setters => setters
+                    .SetProperty(n => n.Status, NotificationStatus.Failed)
+                    .SetProperty(n => n.NextAttemptAt, (DateTime?)null)
+                    .SetProperty(n => n.LockedUntil, (DateTime?)null),
+                cancellationToken);
     }
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
