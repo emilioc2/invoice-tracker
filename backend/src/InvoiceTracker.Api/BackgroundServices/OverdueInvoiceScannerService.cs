@@ -25,14 +25,17 @@ public class OverdueInvoiceScannerService : BackgroundService
     private readonly IServiceScopeFactory _scopeFactory;
     private readonly ILogger<OverdueInvoiceScannerService> _logger;
     private readonly TimeSpan _interval;
+    private readonly TimeProvider _timeProvider;
 
     public OverdueInvoiceScannerService(
         IServiceScopeFactory scopeFactory,
         IConfiguration configuration,
-        ILogger<OverdueInvoiceScannerService> logger)
+        ILogger<OverdueInvoiceScannerService> logger,
+        TimeProvider? timeProvider = null)
     {
         _scopeFactory = scopeFactory;
         _logger = logger;
+        _timeProvider = timeProvider ?? TimeProvider.System;
 
         var minutes = configuration.GetValue<int?>("Kafka:OverdueScanIntervalMinutes") ?? 15;
         _interval = TimeSpan.FromMinutes(minutes);
@@ -67,12 +70,15 @@ public class OverdueInvoiceScannerService : BackgroundService
         using var scope = _scopeFactory.CreateScope();
         var dbContext = scope.ServiceProvider.GetRequiredService<IApplicationDbContext>();
 
-        var now = DateTime.UtcNow;
+        var now = _timeProvider.GetUtcNow().UtcDateTime;
+        // Date-only due dates are stored as midnight UTC, so an invoice is overdue only once its due
+        // date has fully passed. .Date preserves Kind = Utc, which Npgsql requires for timestamptz.
+        var startOfTodayUtc = now.Date;
 
         await using var transaction = await dbContext.BeginTransactionAsync(cancellationToken);
 
         var overdueInvoices = await dbContext.Invoices
-            .Where(i => i.Status == InvoiceStatus.Unpaid && i.DueDate < now && i.ArchivedAt == null)
+            .Where(i => i.Status == InvoiceStatus.Unpaid && i.DueDate < startOfTodayUtc && i.ArchivedAt == null)
             .ToListAsync(cancellationToken);
 
         if (overdueInvoices.Count == 0)

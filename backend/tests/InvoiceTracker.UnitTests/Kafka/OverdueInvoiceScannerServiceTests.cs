@@ -1,3 +1,4 @@
+using System.Globalization;
 using FluentAssertions;
 using InvoiceTracker.Api.BackgroundServices;
 using InvoiceTracker.Application.Common.Interfaces;
@@ -13,20 +14,37 @@ namespace InvoiceTracker.UnitTests.Kafka;
 
 /// <summary>
 /// Unit tests for <see cref="OverdueInvoiceScannerService"/> per architecture.md's test plan:
-/// overdue detection edge cases (due yesterday vs. not-yet-due) and idempotent re-processing
+/// overdue detection edge cases (the 00:00 UTC cutoff: due yesterday vs. due today) and idempotent re-processing
 /// (an invoice already flipped to Overdue is never re-selected/re-queued on a later pass). Exercised
 /// against EF Core's in-memory provider (no real Postgres), via the private <c>ScanAsync</c> method
 /// — see <see cref="PrivateMethodInvoker"/>.
 /// </summary>
 public class OverdueInvoiceScannerServiceTests
 {
-    private static OverdueInvoiceScannerService CreateScanner(IServiceScopeFactory scopeFactory)
+    // A fixed mid-afternoon instant for the cutoff tests, so "earlier today" is also earlier than
+    // "now" and no test depends on when the suite happens to run.
+    private static readonly DateTimeOffset FixedNow = new(2026, 3, 15, 14, 30, 0, TimeSpan.Zero);
+
+    private sealed class SettableTimeProvider : TimeProvider
+    {
+        public DateTimeOffset UtcNow { get; set; } = FixedNow;
+
+        public override DateTimeOffset GetUtcNow() => UtcNow;
+    }
+
+    private static DateTime Utc(string value) =>
+        DateTimeOffset.Parse(value, CultureInfo.InvariantCulture).UtcDateTime;
+
+    private static OverdueInvoiceScannerService CreateScanner(
+        IServiceScopeFactory scopeFactory,
+        TimeProvider? timeProvider = null)
     {
         var configuration = new ConfigurationBuilder().Build();
         return new OverdueInvoiceScannerService(
             scopeFactory,
             configuration,
-            NullLogger<OverdueInvoiceScannerService>.Instance);
+            NullLogger<OverdueInvoiceScannerService>.Instance,
+            timeProvider);
     }
 
     private static async Task ScanAsync(OverdueInvoiceScannerService scanner)
@@ -116,32 +134,91 @@ public class OverdueInvoiceScannerServiceTests
         outbox[0].Payload.Should().Contain(invoiceId.ToString());
     }
 
-    [Fact]
-    public async Task UnpaidInvoiceNotYetDue_IsNotFlipped_AndNoOutboxEntryWritten()
+    private static async Task<Guid> SeedUnpaidInvoiceAsync(
+        IServiceScopeFactory scopeFactory,
+        DateTime dueDate,
+        DateTime? archivedAt = null)
+    {
+        using var scope = scopeFactory.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<IApplicationDbContext>();
+        var (business, client) = SeedBusinessAndClient(db);
+        var invoice = MakeInvoice(business.Id, client.Id, InvoiceStatus.Unpaid, dueDate);
+        invoice.ArchivedAt = archivedAt;
+        db.Invoices.Add(invoice);
+        await db.SaveChangesAsync();
+        return invoice.Id;
+    }
+
+    private static async Task AssertScanResultAsync(
+        IServiceScopeFactory scopeFactory,
+        Guid invoiceId,
+        InvoiceStatus expectedStatus,
+        int expectedOutboxCount)
+    {
+        using var scope = scopeFactory.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<IApplicationDbContext>();
+        var reloaded = await db.Invoices.SingleAsync(i => i.Id == invoiceId);
+        reloaded.Status.Should().Be(expectedStatus);
+        (await db.OutboxMessages.CountAsync()).Should().Be(expectedOutboxCount);
+    }
+
+    [Theory]
+    [InlineData("2026-03-14T00:00:00Z")]
+    [InlineData("2026-03-14T23:59:59Z")]
+    public async Task UnpaidInvoiceDueBeforeStartOfTodayUtc_FlipsToOverdue(string dueDate)
     {
         var scopeFactory = ScopeFactoryHelper.BuildScopeFactory();
+        var invoiceId = await SeedUnpaidInvoiceAsync(scopeFactory, Utc(dueDate));
 
-        Guid invoiceId;
-        using (var scope = scopeFactory.CreateScope())
-        {
-            var db = scope.ServiceProvider.GetRequiredService<IApplicationDbContext>();
-            var (business, client) = SeedBusinessAndClient(db);
-            // Due later today -> not yet overdue.
-            var invoice = MakeInvoice(business.Id, client.Id, InvoiceStatus.Unpaid, DateTime.UtcNow.AddHours(2));
-            invoiceId = invoice.Id;
-            db.Invoices.Add(invoice);
-            await db.SaveChangesAsync();
-        }
+        await ScanAsync(CreateScanner(scopeFactory, new SettableTimeProvider()));
 
-        var scanner = CreateScanner(scopeFactory);
+        await AssertScanResultAsync(scopeFactory, invoiceId, InvoiceStatus.Overdue, expectedOutboxCount: 1);
+    }
+
+    [Theory]
+    [InlineData("2026-03-15T00:00:00Z")] // how a date-only due date of "today" is stored
+    [InlineData("2026-03-15T09:00:00Z")] // today, earlier than the current instant
+    [InlineData("2026-03-15T23:59:59Z")] // today, later than the current instant
+    [InlineData("2026-03-16T00:00:00Z")]
+    public async Task UnpaidInvoiceDueTodayOrLater_IsNotFlipped_AndNoOutboxEntryWritten(string dueDate)
+    {
+        var scopeFactory = ScopeFactoryHelper.BuildScopeFactory();
+        var invoiceId = await SeedUnpaidInvoiceAsync(scopeFactory, Utc(dueDate));
+
+        await ScanAsync(CreateScanner(scopeFactory, new SettableTimeProvider()));
+
+        await AssertScanResultAsync(scopeFactory, invoiceId, InvoiceStatus.Unpaid, expectedOutboxCount: 0);
+    }
+
+    [Fact]
+    public async Task UnpaidInvoiceDueToday_FlipsOnlyOnceTheUtcDateIsTheFollowingDay()
+    {
+        var scopeFactory = ScopeFactoryHelper.BuildScopeFactory();
+        var invoiceId = await SeedUnpaidInvoiceAsync(scopeFactory, Utc("2026-03-15T00:00:00Z"));
+        var clock = new SettableTimeProvider();
+        var scanner = CreateScanner(scopeFactory, clock);
+
+        // Last second of the due date.
+        clock.UtcNow = new DateTimeOffset(2026, 3, 15, 23, 59, 59, TimeSpan.Zero);
         await ScanAsync(scanner);
+        await AssertScanResultAsync(scopeFactory, invoiceId, InvoiceStatus.Unpaid, expectedOutboxCount: 0);
 
-        using var verifyScope = scopeFactory.CreateScope();
-        var verifyDb = verifyScope.ServiceProvider.GetRequiredService<IApplicationDbContext>();
-        var reloaded = await verifyDb.Invoices.SingleAsync(i => i.Id == invoiceId);
-        reloaded.Status.Should().Be(InvoiceStatus.Unpaid);
+        // 00:00 UTC the following day.
+        clock.UtcNow = new DateTimeOffset(2026, 3, 16, 0, 0, 0, TimeSpan.Zero);
+        await ScanAsync(scanner);
+        await AssertScanResultAsync(scopeFactory, invoiceId, InvoiceStatus.Overdue, expectedOutboxCount: 1);
+    }
 
-        (await verifyDb.OutboxMessages.CountAsync()).Should().Be(0);
+    [Fact]
+    public async Task ArchivedUnpaidInvoice_PastDueDate_IsNotFlipped()
+    {
+        var scopeFactory = ScopeFactoryHelper.BuildScopeFactory();
+        var invoiceId = await SeedUnpaidInvoiceAsync(
+            scopeFactory, Utc("2026-03-14T00:00:00Z"), archivedAt: Utc("2026-03-14T12:00:00Z"));
+
+        await ScanAsync(CreateScanner(scopeFactory, new SettableTimeProvider()));
+
+        await AssertScanResultAsync(scopeFactory, invoiceId, InvoiceStatus.Unpaid, expectedOutboxCount: 0);
     }
 
     [Theory]

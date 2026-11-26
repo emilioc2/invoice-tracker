@@ -136,7 +136,7 @@ There are two independent email-sending paths, and three ways to verify either o
 | Trigger | Flow |
 |---|---|
 | Manual — `POST /api/invoices/{id}/send` or `POST /api/invoices/{id}/resend-email` | Handler calls `IEmailSender.SendAsync` directly within the request; the response body's `emailDelivery.status` already tells you `Sent` or `Failed` with no further digging needed. |
-| Automatic overdue reminder | `OverdueInvoiceScannerService` (every `Kafka:OverdueScanIntervalMinutes`, default 15 min) flags `Unpaid` invoices past their due date and writes an outbox row → `OutboxRelayService` (every `Kafka:OutboxRelayIntervalSeconds`, default 15s) publishes it to the `invoice-overdue` Kafka topic → `OverdueNotificationConsumer` (a separate background service) consumes it and calls `IEmailSender.SendAsync`. |
+| Automatic overdue reminder | `OverdueInvoiceScannerService` (every `Kafka:OverdueScanIntervalMinutes`, default 15 min) flags `Unpaid`, non-archived invoices whose due date has fully passed (`DueDate` before 00:00 UTC today, so never on the due date itself) and writes an outbox row → `OutboxRelayService` (every `Kafka:OutboxRelayIntervalSeconds`, default 15s) publishes it to the `invoice-overdue` Kafka topic → `OverdueNotificationConsumer` (a separate background service) consumes it and calls `IEmailSender.SendAsync`. |
 
 ### Local default: no real email is sent unless you configure a Resend key
 
@@ -202,7 +202,7 @@ Two options, from least to most invasive:
   docker exec -it invoicetracker-postgres psql -U invoicetracker -d invoicetracker \
     -c "UPDATE \"Invoices\" SET \"DueDate\" = NOW() - INTERVAL '1 day' WHERE \"Id\" = '<invoice-id>';"
   ```
-  The next scanner tick (≤15 min by default) will pick it up. Combine with the next option to not wait even that long.
+  The next scanner tick (≤15 min by default) will pick it up. The due date has to fall before today in UTC: an invoice due today is not flagged until 00:00 UTC the following day, so backdating by only a few hours may not be enough. Combine with the next option to not wait even that long.
 - **Lower the intervals for a test run** — override `Kafka__OverdueScanIntervalMinutes` (try `1`) and `Kafka__OutboxRelayIntervalSeconds` (try `5`) as environment variables (or edit `appsettings.Development.json` directly, but don't commit that change) before starting the API.
 
 ### Retrieving a new staff user's temp password

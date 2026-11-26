@@ -31,7 +31,13 @@ Eternity Invoicing is a multi-tenant web application that allows businesses to m
 - **Notification** — record of an email-based notification sent to a client: an overdue reminder (automatic, via the Kafka pipeline) or an invoice-sent/resent copy (manual, via Send/Resend — see "Invoice email delivery" below). `Id, InvoiceId, NotificationType (OverdueReminder | InvoiceSent), Status (Pending | Sent | Failed), SentAt (nullable), Channel, Message, SourceEventId`. `SourceEventId` (unique) ties the notification back to what triggered it: the Kafka event's `eventId` for an `OverdueReminder`, or a freshly generated `Guid` per attempt for an `InvoiceSent` row (Send and Resend each generate their own `SourceEventId` — there is no Kafka event on this path). The row is inserted as `Pending` *before* the send is attempted, not after, in both cases — so a crash between sending and recording never results in the same event being processed twice, and (for the Send/Resend path) never silently loses the fact that an attempt was made. See `architecture.md`'s consumer design and "Invoice email delivery" section for the full sequences.
 
 ### Status workflow
-`Draft → Unpaid` (manual, business finalizes/sends — this is also the moment `IssueDate` is set) → `Unpaid → Overdue` (automatic, background job once `DueDate` passes unpaid) → `Unpaid/Overdue → Paid` (manual) → `Draft/Unpaid/Overdue → Cancelled` (manual; not allowed once Paid). `Cancelled` is terminal: no transition leads out of it.
+`Draft → Unpaid` (manual, business finalizes/sends — this is also the moment `IssueDate` is set) → `Unpaid → Overdue` (automatic, background job once the invoice's due date has fully passed unpaid — see "Overdue eligibility" below) → `Unpaid/Overdue → Paid` (manual) → `Draft/Unpaid/Overdue → Cancelled` (manual; not allowed once Paid). `Cancelled` is terminal: no transition leads out of it.
+
+**Overdue eligibility:** an invoice is flagged `Overdue` only once its due date has fully passed, not on the due date itself. Dates are evaluated in UTC; per-business time zones are not supported.
+
+- When the background job runs, the system shall transition an invoice to `Overdue` only if its status is `Unpaid`, it is not archived (`ArchivedAt` is null), and its `DueDate` is earlier than the start of the current day in UTC (`DueDate < today 00:00 UTC`).
+- While the current UTC date is the invoice's due date, the system shall not flag the invoice `Overdue`.
+- The invoice becomes eligible to be flagged from 00:00 UTC on the day after its due date.
 
 ### Permissions
 Role is now a property of a `UserBusinessMembership`, not of a person's identity — the same identity can be Owner of one business and Staff of another, each independently.

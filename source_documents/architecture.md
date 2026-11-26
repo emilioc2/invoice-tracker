@@ -226,9 +226,11 @@ Three hosted (`BackgroundService`) components, all running inside `InvoiceTracke
 ### 1. `OverdueInvoiceScannerService` — flags overdue invoices, writes an outbox entry
 
 Runs on an interval (e.g. every 15 minutes). In a **single database transaction**:
-1. Query `Invoices WHERE Status = Unpaid AND DueDate < now AND ArchivedAt IS NULL`
+1. Query `Invoices WHERE Status = Unpaid AND DueDate < startOfTodayUtc AND ArchivedAt IS NULL`, where `startOfTodayUtc` is 00:00 UTC on the current UTC date
 2. For each match: flip `Status → Overdue`, save
 3. Insert an `OutboxMessage` row for the same invoice
+
+**Overdue cutoff:** the comparison is against the start of the current UTC day, not the current instant, so an invoice is never flagged on its due date. An invoice due today becomes eligible from 00:00 UTC the following day and is picked up by the next scan. Dates are evaluated in UTC; per-business time zones are not supported (see `requirements.md`'s "Overdue eligibility").
 
 Using the transactional outbox pattern here (rather than publishing to Kafka directly from the scanner) means the "this invoice is now overdue" fact and "an event needs to be published for it" fact are committed atomically. If the process crashes right after, nothing is lost — the outbox row is already durably recorded and will be picked up on the next relay pass, even though the invoice itself won't be re-selected by the scanner's query (it's no longer freshly overdue, but its outbox row is still unprocessed).
 
@@ -483,7 +485,7 @@ const form = useForm<InvoiceFormValues>({ resolver: zodResolver(invoiceSchema) }
 
 Pure domain/application logic, no database, no network:
 - Status transitions — every valid transition succeeds (`Draft→Unpaid`, `Unpaid/Overdue→Paid`, `Draft/Unpaid/Overdue→Cancelled`), every invalid one is rejected (e.g. `Paid→Cancelled`, and any transition out of `Cancelled`) for `Invoice`; the same pattern for `Client` (`Active→Removed` succeeds, there is no reverse transition to test) and `User` (`Active→Deactivated` and `Deactivated→Active` both succeed, since `UserStatus` is explicitly bidirectional)
-- Overdue detection — due yesterday + `Unpaid` → should flip; due today → should not; already `Paid`/`Cancelled`/`Overdue` → never reprocessed
+- Overdue detection (cutoff is 00:00 UTC on the current UTC date) — `Unpaid`, not archived, due yesterday (including 23:59:59 UTC yesterday) → should flip; due today (at 00:00 UTC or any later time today, including a time earlier than the current instant) → should not; the same invoice due today → should flip once the current UTC date is the following day; archived → should not; already `Paid`/`Cancelled`/`Overdue` → never reprocessed
 - Totals calculation — `LineTotal = Quantity × UnitPrice`, `Subtotal` = sum of line totals, `TaxAmount = Subtotal × TaxRate`, `Total = Subtotal + TaxAmount`, including rounding behavior
 - Invoice numbering format — `INV-0001` → `INV-0002` sequencing logic in isolation (concurrency-safety is covered at the integration level, below)
 - FluentValidation validators — e.g. `CreateInvoiceCommandValidator` rejects empty line items, negative quantity/price, missing `ClientId`
