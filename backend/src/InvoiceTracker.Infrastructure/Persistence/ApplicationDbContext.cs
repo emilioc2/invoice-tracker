@@ -34,6 +34,7 @@ public class ApplicationDbContext : IdentityDbContext<ApplicationUser, IdentityR
     public DbSet<Client> Clients => Set<Client>();
     public DbSet<Invoice> Invoices => Set<Invoice>();
     public DbSet<InvoiceLineItem> InvoiceLineItems => Set<InvoiceLineItem>();
+    public DbSet<Payment> Payments => Set<Payment>();
     public DbSet<Notification> Notifications => Set<Notification>();
     public DbSet<BusinessInvoiceCounter> BusinessInvoiceCounters => Set<BusinessInvoiceCounter>();
     public DbSet<OutboxMessage> OutboxMessages => Set<OutboxMessage>();
@@ -77,7 +78,7 @@ public class ApplicationDbContext : IdentityDbContext<ApplicationUser, IdentityR
             .FromSql(
                 $"""
                  SELECT *, xmin FROM "Invoices"
-                 WHERE "Status" = 'Unpaid' AND "ArchivedAt" IS NULL AND "DueDate" < {dueBefore}
+                 WHERE "Status" IN ('Unpaid', 'PartiallyPaid') AND "ArchivedAt" IS NULL AND "DueDate" < {dueBefore}
                  ORDER BY "DueDate"
                  LIMIT {batchSize}
                  FOR UPDATE SKIP LOCKED
@@ -130,6 +131,21 @@ public class ApplicationDbContext : IdentityDbContext<ApplicationUser, IdentityR
             .ToListAsync(cancellationToken);
 
         return claimed.SingleOrDefault();
+    }
+
+    public async Task<bool> TryUpdateReminderMessageAsync(
+        Guid notificationId,
+        int claimedAttemptCount,
+        string message,
+        CancellationToken cancellationToken = default)
+    {
+        var updated = await Notifications
+            .Where(n => n.Id == notificationId
+                && n.Status != NotificationStatus.Sent
+                && n.AttemptCount == claimedAttemptCount)
+            .ExecuteUpdateAsync(setters => setters.SetProperty(n => n.Message, message), cancellationToken);
+
+        return updated > 0;
     }
 
     public async Task<bool> TryRecordReminderOutcomeAsync(

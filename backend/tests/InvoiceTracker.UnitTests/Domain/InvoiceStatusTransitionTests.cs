@@ -20,7 +20,7 @@ namespace InvoiceTracker.UnitTests.Domain;
 /// (status, target) pairs in the switch inside <see cref="Invoice.TransitionTo"/> (e.g.
 /// Draft→Overdue, Paid→Draft, Cancelled→Overdue) are never reached by any existing test. This
 /// fills that gap by testing the domain method directly and exhaustively, covering every
-/// (status, target) pair in the 5x5 matrix exactly once.
+/// (status, target) pair in the 6x6 matrix exactly once.
 /// </summary>
 public class InvoiceStatusTransitionTests
 {
@@ -30,37 +30,44 @@ public class InvoiceStatusTransitionTests
     private static Invoice MakeInvoiceWithStatus(InvoiceStatus status) =>
         InvoiceSeeding.MakeInvoice(BusinessId, ClientId, status);
 
-    public static TheoryData<InvoiceStatus, InvoiceStatus> LegalTransitions() => new()
+    private static readonly (InvoiceStatus From, InvoiceStatus To)[] Legal =
     {
-        { InvoiceStatus.Draft, InvoiceStatus.Unpaid },
-        { InvoiceStatus.Unpaid, InvoiceStatus.Overdue },
-        { InvoiceStatus.Unpaid, InvoiceStatus.Paid },
-        { InvoiceStatus.Overdue, InvoiceStatus.Paid },
-        { InvoiceStatus.Draft, InvoiceStatus.Cancelled },
-        { InvoiceStatus.Unpaid, InvoiceStatus.Cancelled },
-        { InvoiceStatus.Overdue, InvoiceStatus.Cancelled },
+        (InvoiceStatus.Draft, InvoiceStatus.Unpaid),
+        (InvoiceStatus.Draft, InvoiceStatus.Cancelled),
+        (InvoiceStatus.Unpaid, InvoiceStatus.PartiallyPaid),
+        (InvoiceStatus.Unpaid, InvoiceStatus.Overdue),
+        (InvoiceStatus.Unpaid, InvoiceStatus.Paid),
+        (InvoiceStatus.Unpaid, InvoiceStatus.Cancelled),
+        (InvoiceStatus.PartiallyPaid, InvoiceStatus.Unpaid),
+        (InvoiceStatus.PartiallyPaid, InvoiceStatus.Overdue),
+        (InvoiceStatus.PartiallyPaid, InvoiceStatus.Paid),
+        (InvoiceStatus.Overdue, InvoiceStatus.Paid),
+        (InvoiceStatus.Overdue, InvoiceStatus.Cancelled),
+        // Reached only by voiding a payment.
+        (InvoiceStatus.Paid, InvoiceStatus.Unpaid),
+        (InvoiceStatus.Paid, InvoiceStatus.PartiallyPaid),
+        (InvoiceStatus.Paid, InvoiceStatus.Overdue),
     };
+
+    public static TheoryData<InvoiceStatus, InvoiceStatus> LegalTransitions()
+    {
+        var data = new TheoryData<InvoiceStatus, InvoiceStatus>();
+        foreach (var (from, to) in Legal)
+        {
+            data.Add(from, to);
+        }
+
+        return data;
+    }
 
     public static TheoryData<InvoiceStatus, InvoiceStatus> IllegalTransitions()
     {
-        var allStatuses = Enum.GetValues<InvoiceStatus>();
-        var legal = new HashSet<(InvoiceStatus, InvoiceStatus)>
-        {
-            (InvoiceStatus.Draft, InvoiceStatus.Unpaid),
-            (InvoiceStatus.Unpaid, InvoiceStatus.Overdue),
-            (InvoiceStatus.Unpaid, InvoiceStatus.Paid),
-            (InvoiceStatus.Overdue, InvoiceStatus.Paid),
-            (InvoiceStatus.Draft, InvoiceStatus.Cancelled),
-            (InvoiceStatus.Unpaid, InvoiceStatus.Cancelled),
-            (InvoiceStatus.Overdue, InvoiceStatus.Cancelled),
-        };
-
         var data = new TheoryData<InvoiceStatus, InvoiceStatus>();
-        foreach (var from in allStatuses)
+        foreach (var from in Enum.GetValues<InvoiceStatus>())
         {
-            foreach (var to in allStatuses)
+            foreach (var to in Enum.GetValues<InvoiceStatus>())
             {
-                if (!legal.Contains((from, to)))
+                if (!Legal.Contains((from, to)))
                 {
                     data.Add(from, to);
                 }
@@ -111,18 +118,17 @@ public class InvoiceStatusTransitionTests
     }
 
     [Theory]
-    [InlineData(InvoiceStatus.Draft)]
     [InlineData(InvoiceStatus.Unpaid)]
     [InlineData(InvoiceStatus.Overdue)]
-    [InlineData(InvoiceStatus.Cancelled)]
-    public void PaidIsTerminal_NoTransitionOutOfPaidIsEverLegal(InvoiceStatus target)
+    public void CancelWithAnAmountPaid_IsRejected(InvoiceStatus from)
     {
-        var invoice = MakeInvoiceWithStatus(InvoiceStatus.Paid);
+        var invoice = MakeInvoiceWithStatus(from);
+        invoice.AmountPaid = 0.01m;
 
-        var act = () => invoice.TransitionTo(target);
+        var act = () => invoice.TransitionTo(InvoiceStatus.Cancelled);
 
         act.Should().Throw<InvalidInvoiceStatusTransitionException>();
-        invoice.Status.Should().Be(InvoiceStatus.Paid);
+        invoice.Status.Should().Be(from);
     }
 
     [Theory]
@@ -130,6 +136,7 @@ public class InvoiceStatusTransitionTests
     [InlineData(InvoiceStatus.Unpaid)]
     [InlineData(InvoiceStatus.Overdue)]
     [InlineData(InvoiceStatus.Paid)]
+    [InlineData(InvoiceStatus.PartiallyPaid)]
     public void CancelledIsTerminal_NoTransitionOutOfCancelledIsEverLegal(InvoiceStatus target)
     {
         var invoice = MakeInvoiceWithStatus(InvoiceStatus.Cancelled);

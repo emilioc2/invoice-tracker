@@ -10,8 +10,8 @@ Clean/layered architecture: each layer only depends inward (API → Infrastructu
 backend/
 ├── src/
 │   ├── InvoiceTracker.Domain/              # Entities, enums, domain logic — zero external dependencies
-│   │   ├── Entities/                       # Business, UserBusinessMembership, Client, Invoice, InvoiceLineItem, Notification — UserBusinessMembership replaces the former 1:1 User entity; see "Multi-business membership" below. Business and Invoice each gain a nullable `PaymentDetails` string column — see "Business payment details" below. Notification carries `AttemptCount`, `NextAttemptAt`, `LockedUntil` — see "Kafka: overdue-notification pipeline" below
-│   │   ├── Enums/                          # InvoiceStatus (Draft/Unpaid/Paid/Overdue/Cancelled), ClientStatus (Active/Removed), UserStatus (Active/Deactivated), UserRole (Owner/Staff), NotificationType (OverdueReminder/InvoiceSent)
+│   │   ├── Entities/                       # Business, UserBusinessMembership, Client, Invoice, InvoiceLineItem, Payment, Notification — UserBusinessMembership replaces the former 1:1 User entity; see "Multi-business membership" below. Business and Invoice each gain a nullable `PaymentDetails` string column — see "Business payment details" below. Notification carries `AttemptCount`, `NextAttemptAt`, `LockedUntil` — see "Kafka: overdue-notification pipeline" below
+│   │   ├── Enums/                          # InvoiceStatus (Draft/Unpaid/PartiallyPaid/Paid/Overdue/Cancelled), ClientStatus (Active/Removed), UserStatus (Active/Deactivated), UserRole (Owner/Staff), NotificationType (OverdueReminder/InvoiceSent)
 │   │   └── Events/                         # InvoiceOverdueEvent (the Kafka payload's domain-side shape)
 │   ├── InvoiceTracker.Application/          # Use cases + ports (interfaces), DTOs, validation
 │   │   ├── Common/
@@ -35,6 +35,8 @@ backend/
 │   │   │   │   ├── SendInvoice/            # Draft → Unpaid
 │   │   │   │   ├── ResendInvoiceEmail/        # re-sends the invoice email, no status transition
 │   │   │   │   ├── MarkInvoicePaid/
+│   │   │   │   ├── RecordPayment/
+│   │   │   │   ├── VoidPayment/
 │   │   │   │   ├── CancelInvoice/
 │   │   │   │   └── ArchiveInvoice/
 │   │   │   └── Queries/
@@ -59,7 +61,7 @@ backend/
 │   │   └── Pdf/                            # QuestPdfInvoiceGenerator : IPdfGenerator
 │   └── InvoiceTracker.Api/                  # Controllers, composition root, Program.cs
 │       ├── Controllers/                    # AuthController, UsersController, ClientsController, InvoicesController, NotificationsController, DashboardController, BusinessController
-│       ├── BackgroundServices/             # OverdueInvoiceScannerService — periodic scan, flips Unpaid→Overdue, publishes event
+│       ├── BackgroundServices/             # OverdueInvoiceScannerService — periodic scan, flips Unpaid/PartiallyPaid→Overdue, writes outbox event
 │       └── Program.cs
 ├── tests/
 │   ├── InvoiceTracker.UnitTests/           # Domain rules: status transitions, overdue calc, totals
@@ -70,13 +72,13 @@ backend/
 
 **UI display note:** the `UserRole.Owner` enum value shown above (and the `"Owner"` string persisted in the `Users.Role` column) is unchanged. The frontend now displays this role to end users as "Admin" — a presentation-layer label only, implemented entirely in frontend display strings. Every other reference to "Owner" in this document (API routes, role checks, test plan, etc.) refers to this same internal/persisted value.
 
-**Indexing:** given the deliberately tight hosting budget (a single `t3.micro`), `Invoices` should carry a composite index on `(BusinessId, Status, DueDate)` — it's hit by the filtered invoice list endpoint and the dashboard summary. The overdue scanner's query spans all businesses, so it has its own partial index: `Invoices (DueDate) WHERE "Status" = 'Unpaid' AND "ArchivedAt" IS NULL`. `Clients` should index `(BusinessId, Status)` since every client list query filters on both. `Invoices` should additionally index `(BusinessId, ArchivedAt)` — Invoice's `ArchivedAt` remains separate from its `Status` workflow (see the domain invariants section below), so it needs its own index rather than being covered by the `(BusinessId, Status, DueDate)` index above.
+**Indexing:** given the deliberately tight hosting budget (a single `t3.micro`), `Invoices` should carry a composite index on `(BusinessId, Status, DueDate)` — it's hit by the filtered invoice list endpoint and the dashboard summary. The overdue scanner's query spans all businesses, so it has its own partial index: `Invoices (DueDate) WHERE "Status" IN ('Unpaid', 'PartiallyPaid') AND "ArchivedAt" IS NULL`. `Payments` has an index on `(InvoiceId)` and a unique index on `(InvoiceId, IdempotencyKey)`. `Clients` should index `(BusinessId, Status)` since every client list query filters on both. `Invoices` should additionally index `(BusinessId, ArchivedAt)` — Invoice's `ArchivedAt` remains separate from its `Status` workflow (see the domain invariants section below), so it needs its own index rather than being covered by the `(BusinessId, Status, DueDate)` index above.
 
 ## Domain invariants: centralized status transitions
 
 Every entity with a lifecycle — `Invoice`, `Client`, and `User` — owns its own status machine via a single guarded domain method, `TransitionTo(TStatus target)`, that internally checks which transitions are legal from the entity's current status and rejects the rest. This is a project-wide convention, not an Invoice-specific one: command handlers and background services call this one method on the relevant entity rather than each independently re-implementing "is this transition legal" checks, which keeps each workflow's rules in exactly one place instead of hand-duplicated across every caller, where they could otherwise silently drift out of sync. Each entity's `Status` property setter is private — the only way to change it is through `TransitionTo`.
 
-- **`Invoice.TransitionTo(InvoiceStatus target)`** — status changes (`Draft→Unpaid`, `Unpaid→Overdue`, `Unpaid/Overdue→Paid`, `Draft/Unpaid/Overdue→Cancelled` — per `requirements.md`'s status workflow; `Cancelled` is terminal) are called from `SendInvoiceCommandHandler`, `MarkInvoicePaidCommandHandler`, `CancelInvoiceCommandHandler`, and `OverdueInvoiceScannerService`. Invoice's `ArchivedAt` (nullable timestamp) remains a separate, orthogonal concept from `Status` — archiving an invoice doesn't change where it sits in the Draft/Unpaid/Overdue/Paid/Cancelled workflow, so it is deliberately *not* folded into this transition machinery.
+- **`Invoice.TransitionTo(InvoiceStatus target)`** — status changes (`Draft→Unpaid`; `Unpaid→PartiallyPaid/Overdue/Paid/Cancelled`; `PartiallyPaid→Unpaid/Overdue/Paid`; `Overdue→Paid/Cancelled`; `Paid→Unpaid/PartiallyPaid/Overdue`; `Draft→Cancelled` — per `requirements.md`'s status workflow; `Cancelled` is terminal) are called from `SendInvoiceCommandHandler`, `MarkInvoicePaidCommandHandler`, `RecordPaymentCommandHandler`, `VoidPaymentCommandHandler`, `CancelInvoiceCommandHandler`, and `OverdueInvoiceScannerService`. A transition to the current status is still illegal, so a caller whose status does not change (e.g. a part payment on an `Overdue` invoice) does not call it. `TransitionTo(Cancelled)` also rejects an invoice whose `AmountPaid` is greater than zero. Because several statuses can now lead to `Unpaid` and `Overdue`, the transition table no longer implies which operation is allowed: `SendInvoiceCommandHandler` must itself require `Draft` (otherwise it could "send" a `Paid` or `PartiallyPaid` invoice), only the `Draft→Unpaid` send sets `IssueDate`, and the `Paid→...` transitions are reached only by voiding a payment. Invoice's `ArchivedAt` (nullable timestamp) remains a separate, orthogonal concept from `Status` — archiving an invoice doesn't change where it sits in the status workflow, so it is deliberately *not* folded into this transition machinery.
 - **`Client.TransitionTo(ClientStatus target)`** — `ClientStatus` is `{ Active, Removed }`. The only legal transition is `Active → Removed` (user-facing "Remove"); there is no reverse transition — a removed client cannot currently be restored. Called from `RemoveClientCommandHandler`, replacing the former bare `client.ArchivedAt ??= DateTime.UtcNow` assignment.
 - **`User.TransitionTo(UserStatus target)`** — `UserStatus` is `{ Active, Deactivated }`. Both directions are legal: `Active → Deactivated` (deactivate) and `Deactivated → Active` (reactivate). Called from `DeactivateUserCommandHandler` and the new `ReactivateUserCommandHandler`, replacing the former bare boolean flip on `IsActive`.
 
@@ -134,7 +136,7 @@ Every query/command handler filters by the caller's `BusinessId`, resolved serve
 
 Handlers that fetch a single entity by id for the current business (the `GetXById`/`UpdateX`/status-change pattern repeated across Clients, Invoices, Users, etc.) should use one shared helper for the "get by id scoped to `BusinessId`, or throw not-found" lookup, rather than each handler restating `.FirstOrDefaultAsync(x => x.Id == id && x.BusinessId == businessId)` plus its own null-check-and-throw inline. A shared helper makes the multi-tenancy filter structurally consistent everywhere it's used instead of copy-pasted, directly serving the "never trust a client-supplied business ID" rule above.
 
-Role checks (`Owner` vs `Staff`) are enforced per-endpoint for user-management operations — see the Users routes below. **Membership resolution:** every handler that used to resolve "the current user" as a single `Domain.User` row now resolves it as "the `UserBusinessMembership` for `ICurrentUserService.UserId` + `ICurrentUserService.BusinessId`" — both still come straight from the JWT's claims exactly as today, so `ICurrentUserService` itself requires no interface or implementation change. A route's `{id}` path parameter for user-management endpoints (`GET/DELETE/POST /api/users/{id}`) now identifies a `UserBusinessMembership.Id`, not a global identity id — a person with memberships in two businesses has two distinct ids, one per business, and each business only ever sees its own.
+Role checks (`Owner` vs `Staff`) are enforced per-endpoint for user-management operations and for voiding a payment — see the Users and Invoices routes below. **Membership resolution:** every handler that used to resolve "the current user" as a single `Domain.User` row now resolves it as "the `UserBusinessMembership` for `ICurrentUserService.UserId` + `ICurrentUserService.BusinessId`" — both still come straight from the JWT's claims exactly as today, so `ICurrentUserService` itself requires no interface or implementation change. A route's `{id}` path parameter for user-management endpoints (`GET/DELETE/POST /api/users/{id}`) now identifies a `UserBusinessMembership.Id`, not a global identity id — a person with memberships in two businesses has two distinct ids, one per business, and each business only ever sees its own.
 
 ## REST API routes
 
@@ -189,17 +191,19 @@ All routes require a JWT bearer token except `register`, `login`, `forgot-passwo
 | Method | Route | Notes |
 |---|---|---|
 | GET | `/api/invoices` | List, with `?status=&clientId=&dateFrom=&dateTo=&pageNumber=&pageSize=` |
-| GET | `/api/invoices/{id}` | Single invoice incl. line items |
+| GET | `/api/invoices/{id}` | Single invoice incl. line items and payments (list responses carry `amountPaid`/`balanceDue` but no `payments`) |
 | POST | `/api/invoices` | Create (always starts as `Draft`, with line items). `IssueDate` is not part of the create payload — it doesn't exist yet |
 | PUT | `/api/invoices/{id}` | Update — only while `Draft`. Once sent, line items/due date/client are locked (mirrors a real invoice being a fixed record once issued); changes after sending mean `Cancel` + create a new one |
 | POST | `/api/invoices/{id}/send` | `Draft → Unpaid`; sets `IssueDate = now` server-side (immutable from this point on). Also attempts to email the client the invoice PDF + details. The status transition always succeeds independently of email outcome — response is `SendInvoiceResult` reporting `EmailDelivery.Status` (`Sent`/`Failed`) separately from the (unconditional, given valid input) status change |
 | POST | `/api/invoices/{id}/resend-email` | Re-sends the invoice PDF + details email, no status transition. Valid for any status except `Draft` (`400` otherwise). Response is `ResendInvoiceEmailResult` reporting only the email delivery outcome |
-| POST | `/api/invoices/{id}/mark-paid` | `Unpaid/Overdue → Paid` |
-| POST | `/api/invoices/{id}/cancel` | `Draft/Unpaid/Overdue → Cancelled` |
+| POST | `/api/invoices/{id}/mark-paid` | `Unpaid/PartiallyPaid/Overdue → Paid`; records a payment for the whole balance due (none if the balance is zero); `400` if archived |
+| POST | `/api/invoices/{id}/payments` | `{ amount, paidAt, method?, reference?, idempotencyKey }`. Any member. Allowed for `Unpaid`, `PartiallyPaid`, `Overdue`. Returns the invoice; `400` if archived. A repeated key with the same amount and `paidAt` records nothing and returns the current invoice; with a different amount or `paidAt`, `409` |
+| POST | `/api/invoices/{id}/payments/{paymentId}/void` | `{ reason }` (required). Owner only (`403` for Staff); `404` cross-tenant; `400` if already voided or the invoice is archived. Returns the invoice |
+| POST | `/api/invoices/{id}/cancel` | `Draft/Unpaid/Overdue → Cancelled`; `400` while non-voided payments exist |
 | DELETE | `/api/invoices/{id}` | Archives (sets `ArchivedAt`) |
 | GET | `/api/invoices/{id}/pdf` | Generates and streams back the invoice PDF |
 
-Every route above that writes an existing invoice (`PUT`, `send`, `mark-paid`, `cancel`, `DELETE`) returns `409 Conflict` when it loses a concurrent-write conflict — see "Optimistic concurrency on `Invoice`" below.
+Every route above that writes an existing invoice (`PUT`, `send`, `mark-paid`, `payments`, `void`, `cancel`, `DELETE`) returns `409 Conflict` when it loses a concurrent-write conflict — see "Optimistic concurrency on `Invoice`" below.
 
 ### Notifications
 | Method | Route | Notes |
@@ -209,7 +213,7 @@ Every route above that writes an existing invoice (`PUT`, `send`, `mark-paid`, `
 ### Dashboard
 | Method | Route | Notes |
 |---|---|---|
-| GET | `/api/dashboard/summary` | Outstanding total, overdue count, counts by status |
+| GET | `/api/dashboard/summary` | Outstanding total (sum of balance due over `Unpaid`, `PartiallyPaid`, `Overdue`; archived excluded), overdue count, counts by status (incl. `PartiallyPaid`) |
 
 ## API implementation notes
 
@@ -256,13 +260,42 @@ The count is cleared once the password is accepted, including when the login the
 - Someone who knows an email address can deliberately lock that account; a password reset unlocks it.
 - Attempts already being verified in parallel when the fifth failure is recorded can still test a password. A correct one is rejected by step 5 if the lockout has been written by then, but the lockout is not a strict cap of 5 guesses under heavy parallelism.
 
+## Partial payments
+
+Implements `requirements.md`'s "Partial payments".
+
+**Data model.** `Payment`: `Id, BusinessId, InvoiceId, Amount (numeric(18,2)), PaidAt (date), Method (nullable, max 50), Reference (nullable, max 200), IdempotencyKey (uuid), RecordedByUserId (nullable), CreatedAt, VoidedAt (nullable), VoidedByUserId (nullable), VoidReason (nullable, max 500)`. It is tenant-scoped and is never deleted. `Invoice.AmountPaid` (`numeric(18,2)`, non-null, default 0) is a stored sum of the non-voided payments. `PaidAt` is a calendar date (`yyyy-MM-dd` in JSON), not an instant, so the UTC `DateTime` conversion rules above do not apply to it.
+
+**One transaction, one concurrency token.** Each handler loads the invoice (`BusinessId`-scoped, shared lookup helper) with its payments, adds or voids the payment, updates `AmountPaid`, `LastModifiedDate` and, where needed, the status, then saves once. The invoice row is therefore always written, so the `xmin` check protects the balance: of two concurrent writers, the loser applies nothing and gets `409`. A violation of the `(InvoiceId, IdempotencyKey)` unique index by a concurrent duplicate request is also returned as `409`; repeating the request then returns the current invoice.
+
+**`RecordPaymentCommandHandler`**, in this order:
+1. Load the invoice (`404` if not the caller's business).
+2. If a payment with this `IdempotencyKey` exists for the invoice (voided or not): when its `Amount` and `PaidAt` equal the request's, return the current invoice and change nothing; otherwise return `409` (`ConflictException`, with a `title` saying the key was already used for a different payment). `method` and `reference` are not compared. This check comes before the archived, status and balance checks, so a retry of the payment that settled the invoice succeeds.
+3. Reject with `400` unless the invoice is not archived, the status is `Unpaid`, `PartiallyPaid` or `Overdue`, and `amount <= Total − AmountPaid` (stored values).
+4. Add the payment (`BusinessId` and `RecordedByUserId` from `ICurrentUserService`) and increase `AmountPaid`.
+5. Zero balance: `TransitionTo(Paid)`. Otherwise `TransitionTo(PartiallyPaid)` only if the status is `Unpaid`.
+
+`RecordPaymentCommandValidator`: `amount > 0` with at most 2 decimal places; `paidAt` present and no later than the current UTC date plus one day (no lower bound); `idempotencyKey` a non-empty GUID; `method` at most 50 and `reference` at most 200 characters. The one-day allowance covers users ahead of UTC. The client generates one GUID key per payment the user intends to record and reuses it when retrying that submission.
+
+**`VoidPaymentCommandHandler`.** The endpoint carries `[Authorize(Roles = "Owner")]`. Load the invoice and the payment belonging to it (`404` otherwise); `400` if the invoice is archived or the payment is already voided. Set the `Void...` fields, reduce `AmountPaid`. An `Overdue` invoice stays `Overdue` (there is no `Overdue → Unpaid/PartiallyPaid` transition). For a `Paid` or `PartiallyPaid` invoice, work out the target status: `Overdue` if `DueDate` is before 00:00 UTC today, else `PartiallyPaid` if `AmountPaid > 0`, else `Unpaid`. Call `TransitionTo` only if the target differs from the current status. The handler writes no `OutboxMessage`, so no automatic reminder follows. The cutoff is the same one the scanner uses; keep it in one place. `VoidPaymentCommandValidator`: `reason` not empty and at most 500 characters.
+
+**`MarkInvoicePaidCommandHandler`.** Requires a non-archived invoice in `Unpaid`, `PartiallyPaid` or `Overdue` (`400` otherwise). If the balance is above zero, add a payment for it (`PaidAt` = current UTC date, `Method` and `Reference` null, server-generated `IdempotencyKey`, `RecordedByUserId` = caller) and set `AmountPaid = Total`. Then `TransitionTo(Paid)`. The route and response are unchanged.
+
+**DTO.** Every invoice response carries `amountPaid` and `balanceDue` (`Total − AmountPaid`), including `GET /api/invoices`. Single-invoice responses also carry `payments`, voided ones included; list responses do not, and the list query does not load payments. Each item is `{ id, amount, paidAt, method, reference, createdAt, voidedAt, voidReason }`; user ids, `IdempotencyKey` and `BusinessId` are not exposed.
+
+**Totals rounding.** `InvoiceTotalsCalculator` rounds with `MidpointRounding.AwayFromZero` to 2 decimals at each step: each `LineTotal`; `Subtotal` as the sum of the rounded line totals; `TaxAmount = round(Subtotal × TaxRate)`; `Total = Subtotal + TaxAmount`. Returned values therefore match the stored ones. Balance checks use the stored values. Existing invoices are not recalculated.
+
+**PDF and email.** While `AmountPaid > 0`, `QuestPdfInvoiceGenerator` shows "Amount paid" and "Balance due" under the total, and `InvoiceEmailContentBuilder` replaces the `Amount due:` line with `Total:`, `Amount paid:` and `Balance due:` lines. While `AmountPaid = 0`, both are unchanged. The PDF does not list individual payments.
+
+**Migration.** Adds the `Payments` table and `Invoices.AmountPaid`, and replaces the scanner's partial index. For every `Paid` invoice with `Total > 0` (archived ones included) it inserts one payment: `Amount = Total`, `PaidAt` = the date of the invoice's `LastModifiedDate` (the closest available record of when it was paid), `Method` null, `Reference = "Recorded before payment tracking"`, a generated `IdempotencyKey`, `RecordedByUserId` null; and sets `AmountPaid = Total`.
+
 ## Optimistic concurrency on `Invoice`
 
 `Invoice` uses PostgreSQL's `xmin` system column as its EF Core concurrency token. PostgreSQL changes `xmin` whenever the row is updated, so no data column is added. Each save of an existing invoice succeeds only if the row's `xmin` still matches the value read; otherwise EF Core raises `DbUpdateConcurrencyException`. This enforces `requirements.md`'s "Concurrent changes to an invoice".
 
-- **Writes covered:** `UpdateInvoiceCommandHandler`, `SendInvoiceCommandHandler`, `MarkInvoicePaidCommandHandler`, `CancelInvoiceCommandHandler`, `ArchiveInvoiceCommandHandler`, and `OverdueInvoiceScannerService`.
+- **Writes covered:** `UpdateInvoiceCommandHandler`, `SendInvoiceCommandHandler`, `MarkInvoicePaidCommandHandler`, `RecordPaymentCommandHandler`, `VoidPaymentCommandHandler`, `CancelInvoiceCommandHandler`, `ArchiveInvoiceCommandHandler`, and `OverdueInvoiceScannerService`.
 - **All or nothing:** the invoice row update and every related change (e.g. `UpdateInvoice`'s line-item removal and insertion) are committed in one transaction, so a conflict leaves all of them unapplied. Line items carry no token of their own.
-- **API response:** a conflict on any of the five API writes returns `409 Conflict` with the existing error body shape, `{ title }`. The `title` is human-readable and tells the user the invoice was changed and to review it and retry. The translation lives in one place (the API's exception-handling middleware), not in each handler. The server does not retry these requests.
+- **API response:** a conflict on any of the seven API writes returns `409 Conflict` with the existing error body shape, `{ title }`. The `title` is human-readable and tells the user the invoice was changed and to review it and retry. The translation lives in one place (the API's exception-handling middleware), not in each handler. The server does not retry these requests.
 - **Send:** the conflict surfaces on the status-transition save, before the PDF is generated, so a losing Send creates no `Notification` row and sends no email.
 - **Scanner:** locks the invoices it claims (`FOR UPDATE SKIP LOCKED`) and keeps the `xmin` check with bounded retry — see "`OverdueInvoiceScannerService`" below. An API write to an invoice the scanner has locked waits for the scanner's batch to commit, then fails the `xmin` check and returns `409`.
 - **Limit of the check:** it covers the interval between the server's own read and save within one request or scan pass. The client supplies no version, so an edit form opened before another user's already-saved change is not detected (out of scope — see `requirements.md`). A request that reads the invoice after the other change was saved is not a conflict; the existing rules (status transitions, Draft-only edit lock) apply to it.
@@ -274,7 +307,7 @@ Four hosted (`BackgroundService`) pipeline components, all running inside `Invoi
 ### 1. `OverdueInvoiceScannerService` — flags overdue invoices, writes an outbox entry
 
 Runs on an interval (e.g. every 15 minutes). A pass works through the eligible invoices in batches of up to 100. Each batch uses a fresh scope and a **single database transaction**:
-1. Claim up to 100 rows of `Invoices WHERE Status = Unpaid AND DueDate < startOfTodayUtc AND ArchivedAt IS NULL` with `FOR UPDATE SKIP LOCKED`, where `startOfTodayUtc` is 00:00 UTC on the current UTC date
+1. Claim up to 100 rows of `Invoices WHERE Status IN (Unpaid, PartiallyPaid) AND DueDate < startOfTodayUtc AND ArchivedAt IS NULL` with `FOR UPDATE SKIP LOCKED`, where `startOfTodayUtc` is 00:00 UTC on the current UTC date
 2. For each claimed invoice: flip `Status → Overdue` and insert an `OutboxMessage` row for it
 3. Save and commit, which releases the row locks
 
@@ -283,7 +316,7 @@ The pass repeats until a claim returns no rows.
 **Claim:** exposed as a method on `IApplicationDbContext` (as the reminder claim is), so no PostgreSQL-specific SQL leaks into the scanner. It runs inside the batch's transaction and returns tracked entities. Implementation constraints:
 - The raw query must select the `xmin` system column as well as the data columns (`SELECT *` omits it), so the concurrency token is populated.
 - The whole query, including `LIMIT` and `FOR UPDATE SKIP LOCKED`, is written in the SQL; no LINQ operator is composed over it.
-- The `Status = 'Unpaid'` and `ArchivedAt IS NULL` conditions are written as SQL literals, not parameters, so the planner can use the partial index (see "Indexing" above).
+- The `Status IN ('Unpaid', 'PartiallyPaid')` and `ArchivedAt IS NULL` conditions are written as SQL literals, not parameters, so the planner can use the partial index (see "Indexing" above).
 
 **Multiple instances:** a row claimed by one instance is skipped, not waited on, by another, and no longer matches once committed as `Overdue`. Two instances therefore never flag the same invoice or queue two events for one transition. A row locked by any other open transaction is also skipped, and is picked up by a later pass if still eligible.
 
@@ -353,7 +386,7 @@ Subscribed to `invoice-overdue` once the topic is ready (see "Kafka topic config
 
 | Invoice | Row inserted | Offset |
 |---|---|---|
-| Found, `Overdue`, `ArchivedAt` null (still owed) | `NotificationType = OverdueReminder`, `Status = Pending`, `Channel = "Email"`, `Message` = reminder body built now, `AttemptCount = 0`, `NextAttemptAt = now`, `LockedUntil = null` | Commit after the insert is saved |
+| Found, `Overdue`, `ArchivedAt` null (still owed) | `NotificationType = OverdueReminder`, `Status = Pending`, `Channel = "Email"`, `Message` = initial reminder body built now (the dispatcher rebuilds it), `AttemptCount = 0`, `NextAttemptAt = now`, `LockedUntil = null` | Commit after the insert is saved |
 | Found, not `Overdue` or `ArchivedAt` set (not owed) | None | Commit |
 | Not found | As for "still owed", but `Status = Failed` and `NextAttemptAt = null` (never retried) | Commit after the insert is saved |
 
@@ -378,7 +411,7 @@ Claiming sets `Status = Pending`, `LockedUntil = now + 5 minutes` and `AttemptCo
 
 1. Check the invoice is still owed (found, `Overdue`, `ArchivedAt` null), scoped by the invoice's business. The event is no longer available here: the business is resolved from the row's `InvoiceId`. If not owed: `Status = Failed`, `NextAttemptAt = null`; no PDF, no email.
 2. Generate the PDF with `IInvoicePdfService.GenerateAsync(invoiceId, businessId, ct)`.
-3. Call `IEmailSender` with the client's **current** email address, subject `Invoice {number} is overdue`, the stored `Message` as the body (not rebuilt), the PDF, and idempotency key `overdue-reminder/{SourceEventId}/{recipientHash}`, where `recipientHash` is a short hash of the recipient address used for this attempt. The hash must be stable across processes and restarts (e.g. a truncated SHA-256, not `string.GetHashCode()`). Attempts to the same address share a key; a corrected address gets a new key, so it does not block the retry.
+3. Build the body from the invoice's current data (client name, invoice number, balance due, total and amount paid, due date, `PaymentDetails`) and save it to `Notification.Message` before sending, only if this attempt's claim is still current (`AttemptCount` unchanged and not `Sent`). Call `IEmailSender` with the client's **current** email address, subject `Invoice {number} is overdue`, that body, the PDF, and idempotency key `overdue-reminder/{SourceEventId}/{contentHash}`, where `contentHash` is a short hash of the recipient address and the balance due (formatted culture-invariantly with 2 decimals) used for this attempt. The body's balance and the key must come from the same read. The hash must be stable across processes and restarts (e.g. a truncated SHA-256, not `string.GetHashCode()`). Attempts to the same address for the same balance share a key; a corrected address or a changed balance gets a new key, so it does not block the retry.
 4. Record the outcome and set `LockedUntil = null`. The write is conditional: it applies only if the row's `Status` is not `Sent` **and** its `AttemptCount` still equals the value set by this attempt's claim, checked atomically with the update. Otherwise nothing is written, so a slow attempt whose lease expired cannot overwrite a newer claim or a `Sent` result. This covers every outcome of an attempt, including "not owed" in step 1.
 
 | Outcome | `Status` | `NextAttemptAt` |
@@ -392,16 +425,17 @@ Claiming sets `Status = Pending`, `LockedUntil = now + 5 minutes` and `AttemptCo
 
 **Idempotency.** The `Pending` claim records intent before the send, but cannot by itself tell whether a crashed attempt reached the provider. Duplicate protection for retries is the Resend `Idempotency-Key`, which Resend keeps for 24 hours; the schedule above (under 3 hours in total) stays within that window while the dispatcher is running. After an outage longer than 24 hours a retry is not protected.
 
-**Deterministic payload.** Resend compares the payload sent under a reused key, so it should be identical across attempts where practical: the body is stored once; the PDF must not embed anything that varies between renders — set `QuestPdfInvoiceGenerator`'s document metadata (creation and modification dates) to fixed values derived from the invoice rather than the current time. Line item ordering is unchanged. A change of recipient address produces a new key. Any other change to the payload between attempts to the same address (for example to the data printed on the PDF) may end in `409 invalid_idempotent_request`.
+**Deterministic payload.** Resend compares the payload sent under a reused key, so it should be identical across attempts where practical: the body is built from the same template and data each time; the PDF must not embed anything that varies between renders — set `QuestPdfInvoiceGenerator`'s document metadata (creation and modification dates) to fixed values derived from the invoice rather than the current time. Line item ordering is unchanged. A change of recipient address or balance due produces a new key. Any other change to the payload between attempts with the same key (for example to the client's name or the payment details) may end in `409 invalid_idempotent_request`. A new key also means no duplicate protection against an earlier attempt that reached the provider without being recorded. The PDF is loaded separately from the body, so a payment recorded between the two reads can make them disagree for that attempt; this is accepted.
 
 **Existing data.** The migration adds `AttemptCount` (`int`, non-null, default 0), `NextAttemptAt` (nullable) and `LockedUntil` (nullable) to `Notifications`. The same change makes `Notifications.Message` unbounded `text` (previously limited to 2000 characters): a reminder body that includes long `PaymentDetails` could otherwise fail to save, and ingest would retry that event forever. **Known limit:** existing `Pending` and `Failed` reminder rows are left as they are. They keep `NextAttemptAt = null`, are never retried automatically, and a redelivered event for them changes nothing. Manual Send/Resend is unchanged. No API route, DTO or UI change.
 
 **Overdue reminder email content:** today's bare one-line message (`"Invoice {number} for {client} is overdue (due {date}, total {amount})."`, no greeting, no attachment) is replaced with a proper letter, structured the same way as the Send/Resend invoice email — greeting, body content, closing — but worded for an overdue reminder rather than "here's your invoice":
 
 - Subject: `Invoice {number} is overdue`
-- Body: `Dear {client},\n\nThis is a reminder that invoice {number} is now overdue.\n\nAmount due: {total}\nDue date: {date}\n\nPlease arrange payment as soon as possible. A copy of the invoice is attached for your reference.\n\nThank you.`
+- Body: `Dear {client},\n\nThis is a reminder that invoice {number} is now overdue.\n\nAmount due: {balanceDue}\nDue date: {date}\n\nPlease arrange payment as soon as possible. A copy of the invoice is attached for your reference.\n\nThank you.`
 - Attachment: the invoice PDF generated by the dispatcher, same as the Send/Resend flow's `pdfAttachment`.
-- The body is built by the consumer at ingest (from the event's fields plus the invoice's `PaymentDetails`) and stored in `Notification.Message`; the subject is derived at send time.
+- While `AmountPaid > 0`, the `Amount due:` line is replaced by the `Total:`, `Amount paid:` and `Balance due:` lines (see "Partial payments").
+- The consumer stores an initial body at ingest; the dispatcher builds the body again at each attempt and overwrites `Notification.Message`, which therefore records what was last sent (or last attempted). The subject is derived at send time.
 
 Whether this is added as a new method on the existing `InvoiceEmailContentBuilder` (e.g. `BuildOverdueReminder(...)` alongside its Send/Resend method) or a small sibling builder is an implementation detail left to the developer's judgment — either way, the overdue and Send/Resend templates should stay visibly related (same greeting/closing conventions, same construction from Invoice+LineItems+Client+Business) so a future wording change to one doesn't quietly drift from the other.
 
@@ -464,7 +498,7 @@ public interface IInvoicePdfService
 Implemented in `Application/Common/Services/` (not Infrastructure — it only orchestrates `IApplicationDbContext` for the Invoice+LineItems+Client+Business assembly query and `IPdfGenerator` for rendering, both of which are already Application-layer-visible dependencies). `GetInvoicePdfQueryHandler`, `SendInvoiceCommandHandler`, `ResendInvoiceEmailCommandHandler`, and `OverdueReminderDispatcher` all depend on this instead of each assembling the query themselves.
 
 **`SendInvoiceCommandHandler` sequence (replaces the plain status-flip):**
-1. Load the invoice (`BusinessId`-scoped), call `Invoice.TransitionTo(InvoiceStatus.Unpaid)` (sets `IssueDate = now` as already specified), save. This is the transition proper — if it fails (e.g. invoice not in `Draft`, or the save loses a concurrency conflict, which returns `409`), the whole command fails, and nothing below runs: no `Notification` row and no email.
+1. Load the invoice (`BusinessId`-scoped), require `Draft` (`400` otherwise), call `Invoice.TransitionTo(InvoiceStatus.Unpaid)` (sets `IssueDate = now` as already specified), save. This is the transition proper — if it fails (e.g. invoice not in `Draft`, or the save loses a concurrency conflict, which returns `409`), the whole command fails, and nothing below runs: no `Notification` row and no email.
 2. Once committed, call `IInvoicePdfService.GenerateAsync(...)`.
 3. Insert a `Notification` row (`Status = Pending`, `NotificationType = InvoiceSent`, `SourceEventId = Guid.NewGuid()`), then call `IEmailSender.SendAsync(client.Email, subject, bodyWithInvoiceDetails, [pdfAttachment], ct)`.
 4. On success, update the row to `Sent`, `SentAt = now`; on failure (exception or non-success result), update to `Failed`. Either outcome is returned alongside the (already-committed) invoice — the email step never rolls back step 1.
@@ -597,11 +631,13 @@ export function useCreateInvoiceMutation() {
 }
 ```
 
-The example above shows only the `['invoices']` invalidation for brevity. In practice, **any mutation that changes an invoice's status or existence** — create, send, mark-paid, cancel, and archive — must invalidate both `['invoices']`-prefixed keys **and** `['dashboard', 'summary']`, since every one of those transitions changes the dashboard's per-status counts and/or outstanding total.
+The example above shows only the `['invoices']` invalidation for brevity. In practice, **any mutation that changes an invoice's status, balance or existence** — create, send, mark-paid, record payment, void payment, cancel, and archive — must invalidate both `['invoices']`-prefixed keys **and** `['dashboard', 'summary']`, since every one of those transitions changes the dashboard's per-status counts and/or outstanding total.
 
 Pages call these hooks directly (`const { data, isLoading } = useInvoicesQuery(filters)`) — no manual loading/error state, no manual refetch-after-mutation wiring.
 
-**Conflict (`409`) handling:** when an invoice action (send, mark-paid, cancel, archive — from the detail page or the list) or an edit save returns `409`, the UI shows the response's `title` to the user and refetches the invoice, so the user reviews its current state before retrying. The refetch belongs in the invoice mutation hooks (invalidating the invoice's query keys on a `409`), the same place as the success invalidation above. The UI does not retry the request automatically.
+**Payments UI:** `types/invoice.ts` adds `PartiallyPaid`, `amountPaid`, `balanceDue` and `payments` (present on single-invoice responses only). "Record payment", "Mark paid" and "Void" are hidden for an archived invoice, and "Cancel" is hidden while `amountPaid > 0`, wherever these actions appear. `InvoiceFilters` offers `PartiallyPaid`. `InvoiceStatusBadge` labels it "Partially paid" and also shows that badge, next to the status badge, whenever `0 < amountPaid < total` (including `Overdue`). `InvoiceDetailPage` shows amount paid, balance due and the payment history, a "Record payment" dialog (React Hook Form + Zod, matching the backend validator; one idempotency key per opened dialog, reused on retry) and "Mark paid" for `Unpaid`/`PartiallyPaid`/`Overdue`, and a "Void" action with a required reason for the Owner only. The record and void mutations invalidate the `['invoices']` keys and `['dashboard', 'summary']`.
+
+**Conflict (`409`) handling:** when an invoice action (send, mark-paid, record payment, void payment, cancel, archive — from the detail page or the list) or an edit save returns `409`, the UI shows the response's `title` to the user and refetches the invoice, so the user reviews its current state before retrying. The refetch belongs in the invoice mutation hooks (invalidating the invoice's query keys on a `409`), the same place as the success invalidation above. The UI does not retry the request automatically.
 
 **Forms pattern** — a Zod schema defines both the TypeScript type and the validation rules, wired into React Hook Form via `zodResolver`:
 
@@ -623,12 +659,23 @@ const form = useForm<InvoiceFormValues>({ resolver: zodResolver(invoiceSchema) }
 ### Backend unit tests (`InvoiceTracker.UnitTests` — xUnit, FluentAssertions, NSubstitute)
 
 Pure domain/application logic, no database, no network:
-- Status transitions — every valid transition succeeds (`Draft→Unpaid`, `Unpaid/Overdue→Paid`, `Draft/Unpaid/Overdue→Cancelled`), every invalid one is rejected (e.g. `Paid→Cancelled`, and any transition out of `Cancelled`) for `Invoice`; the same pattern for `Client` (`Active→Removed` succeeds, there is no reverse transition to test) and `User` (`Active→Deactivated` and `Deactivated→Active` both succeed, since `UserStatus` is explicitly bidirectional)
-- Overdue detection (cutoff is 00:00 UTC on the current UTC date) — `Unpaid`, not archived, due yesterday (including 23:59:59 UTC yesterday) → should flip; due today (at 00:00 UTC or any later time today, including a time earlier than the current instant) → should not; the same invoice due today → should flip once the current UTC date is the following day; archived → should not; already `Paid`/`Cancelled`/`Overdue` → never reprocessed
-- Totals calculation — `LineTotal = Quantity × UnitPrice`, `Subtotal` = sum of line totals, `TaxAmount = Subtotal × TaxRate`, `Total = Subtotal + TaxAmount`, including rounding behavior
+- Status transitions — every valid transition listed under "Domain invariants" succeeds, every invalid one is rejected (e.g. `Paid→Cancelled`, `PartiallyPaid→Cancelled`, cancel with `AmountPaid > 0`, and any transition out of `Cancelled`) for `Invoice`; the same pattern for `Client` (`Active→Removed` succeeds, there is no reverse transition to test) and `User` (`Active→Deactivated` and `Deactivated→Active` both succeed, since `UserStatus` is explicitly bidirectional)
+- Overdue detection (cutoff is 00:00 UTC on the current UTC date) — `Unpaid` or `PartiallyPaid`, not archived, due yesterday (including 23:59:59 UTC yesterday) → should flip; due today (at 00:00 UTC or any later time today, including a time earlier than the current instant) → should not; the same invoice due today → should flip once the current UTC date is the following day; archived → should not; already `Paid`/`Cancelled`/`Overdue` → never reprocessed
+- Totals calculation — `LineTotal = Quantity × UnitPrice`, `Subtotal` = sum of line totals, `TaxAmount = Subtotal × TaxRate`, `Total = Subtotal + TaxAmount`, each rounded to 2 decimals away from zero (including midpoint cases, and `Subtotal` summing the rounded line totals)
 - Invoice numbering format — `INV-0001` → `INV-0002` sequencing logic in isolation (concurrency-safety is covered at the integration level, below)
 - FluentValidation validators — e.g. `CreateInvoiceCommandValidator` rejects empty line items, negative quantity/price, missing `ClientId`
-- Command handlers — using EF Core's in-memory provider (fast, no real Postgres) rather than mocking `DbContext` directly: e.g. `MarkInvoicePaidCommandHandler` throws for an invoice not in `Unpaid`/`Overdue`
+- Command handlers — using EF Core's in-memory provider (fast, no real Postgres) rather than mocking `DbContext` directly: e.g. `MarkInvoicePaidCommandHandler` throws for an invoice not in `Unpaid`/`PartiallyPaid`/`Overdue`
+- `RecordPaymentCommandHandler` and its validator:
+  - a part payment moves `Unpaid` to `PartiallyPaid`, leaves `PartiallyPaid` and `Overdue` unchanged, and increases `AmountPaid`; paying the exact balance gives `Paid` from each of the three
+  - rejects `Draft`, `Paid` and `Cancelled`; rejects zero, negative, more than 2 decimals, above the balance, an archived invoice, a missing or non-GUID key, `method` over 50 and `reference` over 200 characters
+  - `paidAt` of today plus one day (UTC) and a date long before the issue date are accepted; today plus two days is rejected
+  - a repeated key with the same amount and `paidAt` records nothing and returns the invoice, including after it became `Paid`, was archived, or that payment was voided; with a different amount or `paidAt` it returns a conflict; the same key on another invoice records a payment
+  - `VoidPaymentCommandHandler` and `MarkInvoicePaidCommandHandler` reject an archived invoice; a void reason over 500 characters is rejected
+- `VoidPaymentCommandHandler`: sets the void fields and reduces `AmountPaid`; from `Paid` or `PartiallyPaid` the resulting status is `Overdue` when past due, else `PartiallyPaid`, else `Unpaid` (due today is not past due); an `Overdue` invoice stays `Overdue`; writes no `OutboxMessage`; rejects an already voided payment and an empty reason
+- `MarkInvoicePaidCommandHandler`: records one payment for the balance, not the total, after a part payment; records none for a zero balance
+- `SendInvoiceCommandHandler` rejects `PartiallyPaid` and `Paid` invoices and leaves `IssueDate` unchanged
+- `CancelInvoiceCommandHandler`: rejected while a non-voided payment exists; allowed once all are voided and the status is `Unpaid` or `Overdue`
+- PDF and email content show amount paid and balance due only when `AmountPaid > 0`
 - Kafka pipeline components tested in isolation: `OverdueInvoiceScannerService`, `OutboxRelayService`, `OverdueNotificationConsumer`, and `OverdueReminderDispatcher` each get unit tests against mocked dependencies (`IEventPublisher`/`IEmailSender`/`IInvoicePdfService`) — no real Kafka broker in the test suite. End-to-end confidence that the full chain works together comes from manual verification against the real `docker-compose` stack, not an automated test.
 - `OverdueInvoiceScannerService` batching (claim faked):
   - claims with a batch size of 100 and keeps claiming until a claim returns no rows, committing each batch separately
@@ -651,16 +698,16 @@ Pure domain/application logic, no database, no network:
   - the lookup is scoped by both `invoiceId` and `businessId`
   - an ingest failure (e.g. save throws) does not commit, seeks back to the same offset, waits 5 seconds, and the same message succeeds on retry
 - `OverdueReminderDispatcher` (claiming faked; its real behaviour is covered by integration tests):
-  - success sends to the client's current email with the expected subject, the stored body, the PDF and key `overdue-reminder/{SourceEventId}/{recipientHash}`, then records `Sent`, `SentAt`, `NextAttemptAt` and `LockedUntil` null
+  - success sends to the client's current email with the expected subject, a body built from the current balance due, the PDF and key `overdue-reminder/{SourceEventId}/{contentHash}`, stores that body in `Message`, then records `Sent`, `SentAt`, `NextAttemptAt` and `LockedUntil` null
   - failures after attempts 1-4 schedule 1 min, 5 min, 30 min and 2 h (using a controllable clock); attempt 5 leaves `NextAttemptAt` null
   - PDF generation throwing is a failed attempt, not left `Pending`
   - a not-owed or missing invoice ends `Failed` with no retry, and neither PDF generation nor send is called
   - `concurrent_idempotent_requests` is rescheduled; `invalid_idempotent_request` ends `Failed` with no retry
   - an expired `Pending` row with 5 attempts used becomes `Failed`
-  - the key is the same for repeated attempts to one address and differs after the client's email changes
+  - the key and body are the same for repeated attempts with one address and balance; the key differs after the client's email or the balance due changes, and the body shows the new balance
 - Payload determinism: rendering the same unchanged invoice twice, at different times, yields identical PDF bytes
 - `SendInvoiceCommandHandler`: status transition still succeeds and persists when `IEmailSender` throws/returns failure; `Notification` recorded as `Sent` on success and `Failed` on failure, in both cases `NotificationType = InvoiceSent`
-- `ResendInvoiceEmailCommandHandler`: rejects a `Draft` invoice with no side effects; succeeds for `Unpaid`/`Overdue`/`Paid`/`Cancelled` without mutating invoice status; records a new `Notification` with a fresh `SourceEventId` each call
+- `ResendInvoiceEmailCommandHandler`: rejects a `Draft` invoice with no side effects; succeeds for `Unpaid`/`PartiallyPaid`/`Overdue`/`Paid`/`Cancelled` without mutating invoice status; records a new `Notification` with a fresh `SourceEventId` each call
 - `ResendEmailSender`: builds a correct JSON request with base64-encoded attachments when present (against a fake `HttpMessageHandler`, no real Resend call); sends the `Idempotency-Key` header only when a key is supplied; surfaces `409 invalid_idempotent_request` distinctly from `409 concurrent_idempotent_requests` and other failures
 - Account lockout in `IdentityService` (mocked `UserManager` and `ILoginAttemptStore`):
   - the configured Identity options are 5 attempts, 15 minutes, enabled for new users
@@ -692,7 +739,8 @@ Full HTTP pipeline, real database, real migrations:
 - Client & Invoice CRUD — including the Draft-only edit lock, and that removing a Client (`Status → Removed`) or archiving an Invoice (`ArchivedAt`) each hides the record from the default list without deleting it
 - Invoice numbering concurrency — fire concurrent create-invoice requests for the same business, assert no duplicate numbers (proves the row-locking counter approach under contention)
 - Invoice write conflicts (real Postgres, since the in-memory provider has no `xmin`) — force each conflict deterministically by committing a competing change between the writer's read and its save, not by relying on timing:
-  - each of update, send, mark-paid, cancel, and archive returns `409` with a `title`, and the competing change remains intact
+  - each of update, send, mark-paid, record payment, void payment, cancel, and archive returns `409` with a `title`, and the competing change remains intact
+  - a losing record or void leaves the payments and `AmountPaid` unchanged; two concurrent payments can never take `AmountPaid` above `Total`
   - a losing update leaves the invoice fields and line items unchanged
   - a losing send calls `IEmailSender` zero times and creates no `Notification` row
   - a scanner batch whose save conflicts (injected, since a competing writer cannot change a locked row) commits no status changes and no `OutboxMessage` rows from that attempt; the retry flags the eligible invoices once
@@ -702,7 +750,7 @@ Full HTTP pipeline, real database, real migrations:
   - while one transaction holds a claim, a second invoice claim returns only other rows, without waiting
   - two scanner passes over the same data flag each invoice once and create exactly one `OutboxMessage` per invoice
   - with more than 100 eligible invoices, one pass flags them all
-  - a row locked by another transaction is skipped and flagged by a later pass; ineligible invoices (not `Unpaid`, due today, archived) are never claimed
+  - a row locked by another transaction is skipped and flagged by a later pass; ineligible invoices (not `Unpaid` or `PartiallyPaid`, due today, archived) are never claimed
   - the claimed entities carry their `xmin` token
   - the same skip-locked behaviour for outbox claims, which return at most 20 eligible rows, oldest first; two relays running together publish each row once
   - outbox claims exclude processed rows and rows whose `NextAttemptAt` is in the future, and include rows with it null or past; older rows that are backing off do not stop newer rows being claimed
@@ -719,7 +767,17 @@ Full HTTP pipeline, real database, real migrations:
   - an outcome write is discarded when the row is already `Sent`, or when `AttemptCount` has moved past that attempt's claim
   - a `Notification` with a `Message` longer than 2000 characters saves
 - Role-based authorization — Staff attempting `POST /api/users` → `403`; Owner succeeds; Owner attempting to deactivate their own account → `400`; Owner reactivating a previously deactivated Staff user succeeds and the user can log in again
-- Dashboard summary — seed invoices across statuses, assert the numbers match
+- Dashboard summary — seed invoices across statuses, including `PartiallyPaid` and a partly paid `Overdue` one, assert the numbers match (outstanding = balances due)
+- Payments (real Postgres, full HTTP):
+  - record, then void, round trip; `GET` returns `amountPaid`, `balanceDue` and `payments`, including voided ones
+  - Owner and Staff can record; Staff voiding gets `403`; another business's invoice or payment gets `404`; a payment id from a different invoice gets `404`
+  - a repeated idempotency key creates one row; concurrent duplicates create one row; a reused key with a different amount or `paidAt` returns `409`
+  - record, void and mark-paid on an archived invoice return `400`
+  - `payments` appears on single-invoice responses with exactly the listed item fields and not on list responses, which carry `amountPaid` and `balanceDue`
+  - an invoice whose totals need rounding returns the same values on create and on a later `GET`, and can be paid to a zero balance
+  - cancel returns `400` with a non-voided payment and succeeds after voiding it
+  - the scanner flags a past-due `PartiallyPaid` invoice once and queues one event
+  - the migration gives each existing `Paid` invoice with `Total > 0` one payment with `RecordedByUserId` null and `AmountPaid = Total`, leaves other invoices at 0, and creates the new partial index filter
 - PDF export — response is a valid PDF (content-type + `%PDF` magic bytes), not a visual/content assertion
 - `POST /api/invoices/{id}/send` response includes `EmailDelivery.Status`; invoice transitions to `Unpaid` even when the test's fake `IEmailSender` is configured to fail
 - `POST /api/invoices/{id}/resend-email` → `400` for a `Draft` invoice, `200` + new `Notification` row for a non-`Draft` one
@@ -738,7 +796,9 @@ Full HTTP pipeline, real database, real migrations:
 
 A handful of the highest-value cases, not exhaustive coverage:
 - Invoice form validation (Zod/RHF) blocks submission on bad input, succeeds on valid input
-- `InvoiceStatusBadge` renders the right label per status
+- `InvoiceStatusBadge` renders the right label per status, and shows "Partially paid" alongside `Overdue` for a partly paid invoice
+- Record payment dialog blocks an amount of zero, above the balance or with 3 decimals; the Void action is shown to the Owner and not to Staff, and requires a reason
+- Record payment, Mark paid and Void are hidden for an archived invoice; Cancel is hidden while `amountPaid > 0`
 - `ProtectedRoute` redirects when unauthenticated
 - Invoice list status filter produces the right query params against a mocked API
 - A `409` from an invoice action or edit shows the returned message and refetches the invoice
@@ -757,7 +817,7 @@ The actual `README.md`, written once implementation starts, will cover:
 8. Database migrations — how they're applied (auto-applied on container startup, or manual `dotnet ef database update`)
 9. Deployment — Vercel's git-integration for the frontend; GitHub Actions building/pushing the API image to GHCR, then how it's rolled out on the EC2 instance; note on the Kubernetes manifests being present but not live
 10. CI/CD — what the GitHub Actions pipeline actually runs
-11. **Design decisions & trade-offs** — the most important section: clean architecture + CQRS/MediatR, JWT+Identity over cookie auth, transactional outbox for Kafka publishing, database-driven reminder retry rather than Kafka redelivery, KRaft mode Kafka, the Resend sandbox-mode delivery limitation, the `t3.micro` RAM trade-off and mitigations, why K8s manifests aren't live, Draft-only invoice editing, centralized status transitions (`TransitionTo`) applied consistently across Invoice/Client/User, soft-delete via `Status`/`ArchivedAt` over hard delete, per-business invoice numbering under concurrency, idempotent Kafka consumption via `SourceEventId`, duplicate-send protection via the Resend `Idempotency-Key`, multi-instance safety through `FOR UPDATE SKIP LOCKED` claims, shared Data Protection keys, trusted-network forwarded headers, per-instance rate limiting, account lockout counted atomically in the database (and its deliberate-lockout trade-off)
+11. **Design decisions & trade-offs** — the most important section: clean architecture + CQRS/MediatR, JWT+Identity over cookie auth, transactional outbox for Kafka publishing, database-driven reminder retry rather than Kafka redelivery, KRaft mode Kafka, the Resend sandbox-mode delivery limitation, the `t3.micro` RAM trade-off and mitigations, why K8s manifests aren't live, Draft-only invoice editing, an append-and-void payment ledger with idempotent recording, centralized status transitions (`TransitionTo`) applied consistently across Invoice/Client/User, soft-delete via `Status`/`ArchivedAt` over hard delete, per-business invoice numbering under concurrency, idempotent Kafka consumption via `SourceEventId`, duplicate-send protection via the Resend `Idempotency-Key`, multi-instance safety through `FOR UPDATE SKIP LOCKED` claims, shared Data Protection keys, trusted-network forwarded headers, per-instance rate limiting, account lockout counted atomically in the database (and its deliberate-lockout trade-off)
 12. Known limitations / possible future work — ties back to `requirements.md`'s out-of-scope list
 13. Folder structure overview (brief, linking back to this document)
 

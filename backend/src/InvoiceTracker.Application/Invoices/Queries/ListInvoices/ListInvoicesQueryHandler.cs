@@ -65,7 +65,7 @@ public class ListInvoicesQueryHandler : IRequestHandler<ListInvoicesQuery, Pagin
                 (invoice, client) => new { Invoice = invoice, client.Name })
             .ToListAsync(cancellationToken);
 
-        var items = page.Select(x => x.Invoice.ToDto(x.Name)).ToList();
+        var items = page.Select(x => x.Invoice.ToDto(x.Name, includePayments: false)).ToList();
 
         return new PaginatedResult<InvoiceDto>(items, totalCount, request.PageNumber, request.PageSize);
     }

@@ -135,12 +135,14 @@ public class SendInvoiceCommandHandlerTests
     [InlineData(InvoiceStatus.Overdue)]
     [InlineData(InvoiceStatus.Paid)]
     [InlineData(InvoiceStatus.Cancelled)]
+    [InlineData(InvoiceStatus.PartiallyPaid)]
     public async Task NonDraftInvoice_CannotBeSent_ThrowsBadRequest(InvoiceStatus startingStatus)
     {
         using var db = TestApplicationDbContext.Create();
         var business = InvoiceSeeding.MakeBusiness();
         var client = InvoiceSeeding.MakeClient(business.Id);
         var invoice = InvoiceSeeding.MakeInvoice(business.Id, client.Id, startingStatus);
+        var issuedAt = invoice.IssueDate;
 
         db.Businesses.Add(business);
         db.Clients.Add(client);
@@ -156,6 +158,7 @@ public class SendInvoiceCommandHandlerTests
 
         var reloaded = db.Invoices.Single(i => i.Id == invoice.Id);
         reloaded.Status.Should().Be(startingStatus);
+        reloaded.IssueDate.Should().Be(issuedAt);
 
         // No email-related side effects should run if the transition itself was rejected.
         await emailSender.DidNotReceive().SendAsync(

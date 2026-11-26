@@ -4,7 +4,36 @@
 // it's `undefined`/`null` on single-invoice reads (GET /api/invoices/{id}), which still only
 // carry `clientId`; resolving a display name there remains a frontend concern (see
 // `components/invoices/ClientName.tsx`).
-export type InvoiceStatus = "Draft" | "Unpaid" | "Overdue" | "Paid" | "Cancelled";
+export type InvoiceStatus =
+  | "Draft"
+  | "Unpaid"
+  | "PartiallyPaid"
+  | "Overdue"
+  | "Paid"
+  | "Cancelled";
+
+export interface Payment {
+  id: string;
+  amount: number;
+  /** A calendar date (`yyyy-MM-dd`), not an instant — see `formatDateOnly`. */
+  paidAt: string;
+  method: string | null;
+  reference: string | null;
+  createdAt: string;
+  /** `null` unless the payment has been voided; voided payments stay in the history. */
+  voidedAt: string | null;
+  voidReason: string | null;
+}
+
+// Request body for POST /api/invoices/{id}/payments.
+export interface RecordPaymentInput {
+  amount: number;
+  paidAt: string;
+  method?: string;
+  reference?: string;
+  /** One GUID per opened dialog, reused on retry, so a resubmission is never recorded twice. */
+  idempotencyKey: string;
+}
 
 export interface InvoiceLineItem {
   id: string;
@@ -30,6 +59,12 @@ export interface Invoice {
   taxRate: number;
   taxAmount: number;
   total: number;
+  /** Sum of the non-voided payments. */
+  amountPaid: number;
+  /** `total - amountPaid`. */
+  balanceDue: number;
+  /** Only present on single-invoice responses, not list items. */
+  payments?: Payment[];
   notes: string | null;
   /** Nullable free-text payment instructions — see requirements.md's "Business payment details"
    * section. Snapshotted from `Business.PaymentDetails` at creation unless explicitly overridden;

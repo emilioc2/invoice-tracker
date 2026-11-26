@@ -5,6 +5,7 @@ import type {
   Invoice,
   InvoiceInput,
   InvoiceStatus,
+  RecordPaymentInput,
   ResendInvoiceEmailResult,
   SendInvoiceResult,
 } from "@/types/invoice";
@@ -79,6 +80,18 @@ export function resendEmail(id: string): Promise<ResendInvoiceEmailResult> {
 
 export function markPaid(id: string): Promise<Invoice> {
   return apiFetch<Invoice>(`/api/invoices/${id}/mark-paid`, { method: "POST" });
+}
+
+export function recordPayment(id: string, input: RecordPaymentInput): Promise<Invoice> {
+  return apiFetch<Invoice>(`/api/invoices/${id}/payments`, { method: "POST", body: input });
+}
+
+// Owner only (403 for Staff).
+export function voidPayment(id: string, paymentId: string, reason: string): Promise<Invoice> {
+  return apiFetch<Invoice>(`/api/invoices/${id}/payments/${paymentId}/void`, {
+    method: "POST",
+    body: { reason },
+  });
 }
 
 export function cancel(id: string): Promise<Invoice> {

@@ -98,4 +98,27 @@ public class InvoiceEmailContentBuilderTests
         bodyWithBlank.Should().Be(bodyWithout);
         bodyWithBlank.Should().NotContain("Payment details");
     }
+
+    [Fact]
+    public void WhileSomethingIsPaid_BothBodiesShowTotalAmountPaidAndBalanceDue()
+    {
+        var business = InvoiceSeeding.MakeBusiness();
+        var client = InvoiceSeeding.MakeClient(business.Id);
+        var invoice = InvoiceSeeding.MakeInvoice(business.Id, client.Id, InvoiceStatus.PartiallyPaid);
+        var unpaidBody = InvoiceEmailContentBuilder.Build(invoice, client).Body;
+        invoice.AmountPaid = 250m;
+        var expected =
+            $"Total: {CurrencyFormatter.Format(1000m)}\n" +
+            $"Amount paid: {CurrencyFormatter.Format(250m)}\n" +
+            $"Balance due: {CurrencyFormatter.Format(750m)}\n";
+
+        var sent = InvoiceEmailContentBuilder.Build(invoice, client).Body;
+        var reminder = InvoiceEmailContentBuilder.BuildOverdueReminder(
+            invoice.InvoiceNumber, client.Name, invoice.Total, invoice.DueDate, amountPaid: 250m).Body;
+
+        unpaidBody.Should().Contain($"Amount due: {CurrencyFormatter.Format(1000m)}\n")
+            .And.NotContain("Amount paid:").And.NotContain("Balance due:");
+        sent.Should().Contain(expected).And.NotContain("Amount due:");
+        reminder.Should().Contain(expected).And.NotContain("Amount due:");
+    }
 }

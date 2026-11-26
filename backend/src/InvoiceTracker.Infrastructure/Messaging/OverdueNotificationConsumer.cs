@@ -179,11 +179,11 @@ public class OverdueNotificationConsumer : BackgroundService
             return;
         }
 
-        // Scoped by both invoiceId and businessId. PaymentDetails (needed for the body) comes from
-        // the same query.
+        // Scoped by both invoiceId and businessId. The amounts and PaymentDetails for the initial
+        // body come from the same query.
         var invoice = await dbContext.Invoices
             .Where(i => i.Id == @event.InvoiceId && i.BusinessId == @event.BusinessId)
-            .Select(i => new { i.Status, i.ArchivedAt, i.PaymentDetails })
+            .Select(i => new { i.Status, i.ArchivedAt, i.PaymentDetails, i.Total, i.AmountPaid })
             .FirstOrDefaultAsync(cancellationToken);
 
         if (invoice is not null && (invoice.Status != InvoiceStatus.Overdue || invoice.ArchivedAt is not null))
@@ -196,7 +196,12 @@ public class OverdueNotificationConsumer : BackgroundService
         }
 
         var (_, body) = InvoiceEmailContentBuilder.BuildOverdueReminder(
-            @event.InvoiceNumber, @event.ClientName, @event.TotalAmount, @event.DueDate, invoice?.PaymentDetails);
+            @event.InvoiceNumber,
+            @event.ClientName,
+            invoice?.Total ?? @event.TotalAmount,
+            @event.DueDate,
+            invoice?.PaymentDetails,
+            invoice?.AmountPaid ?? 0m);
 
         // A missing invoice is recorded as Failed with no NextAttemptAt, so it is never attempted.
         dbContext.Notifications.Add(new Notification

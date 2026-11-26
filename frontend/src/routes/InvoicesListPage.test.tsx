@@ -223,6 +223,8 @@ describe("InvoicesListPage denormalized client name", () => {
           taxRate: 0,
           taxAmount: 0,
           total: 100,
+          amountPaid: 0,
+          balanceDue: 100,
           notes: "",
           lastModifiedDate: "2026-01-01T00:00:00Z",
           archivedAt: null,
@@ -277,6 +279,8 @@ describe("InvoicesListPage denormalized client name", () => {
           taxRate: 0,
           taxAmount: 0,
           total: 50,
+          amountPaid: 0,
+          balanceDue: 50,
           notes: "",
           lastModifiedDate: "2026-01-01T00:00:00Z",
           archivedAt: null,
@@ -326,6 +330,8 @@ describe("InvoicesListPage — archive 409 conflict", () => {
       dueDate: "2026-02-01T00:00:00Z",
       status: "Draft",
       total: 100,
+      amountPaid: 0,
+      balanceDue: 100,
       lineItems: [],
     } as unknown as Invoice;
     const capturedUrls: string[] = [];

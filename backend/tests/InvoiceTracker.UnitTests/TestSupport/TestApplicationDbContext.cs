@@ -38,6 +38,7 @@ public class TestApplicationDbContext : DbContext, IApplicationDbContext
     public DbSet<Client> Clients => Set<Client>();
     public DbSet<Invoice> Invoices => Set<Invoice>();
     public DbSet<InvoiceLineItem> InvoiceLineItems => Set<InvoiceLineItem>();
+    public DbSet<Payment> Payments => Set<Payment>();
     public DbSet<BusinessInvoiceCounter> BusinessInvoiceCounters => Set<BusinessInvoiceCounter>();
     public DbSet<Notification> Notifications => Set<Notification>();
     public DbSet<OutboxMessage> OutboxMessages => Set<OutboxMessage>();
@@ -60,7 +61,8 @@ public class TestApplicationDbContext : DbContext, IApplicationDbContext
     {
         _probe?.ClaimBatchSizes.Add(batchSize);
         return Invoices
-            .Where(i => i.Status == InvoiceStatus.Unpaid && i.ArchivedAt == null && i.DueDate < dueBefore)
+            .Where(i => (i.Status == InvoiceStatus.Unpaid || i.Status == InvoiceStatus.PartiallyPaid)
+                && i.ArchivedAt == null && i.DueDate < dueBefore)
             .OrderBy(i => i.DueDate)
             .Take(batchSize)
             .ToListAsync(cancellationToken);
@@ -129,6 +131,28 @@ public class TestApplicationDbContext : DbContext, IApplicationDbContext
         await SaveChangesAsync(cancellationToken);
         Entry(row).State = EntityState.Detached;
         return row;
+    }
+
+    public async Task<bool> TryUpdateReminderMessageAsync(
+        Guid notificationId,
+        int claimedAttemptCount,
+        string message,
+        CancellationToken cancellationToken = default)
+    {
+        var row = await Notifications.FirstOrDefaultAsync(
+            n => n.Id == notificationId
+                && n.Status != NotificationStatus.Sent
+                && n.AttemptCount == claimedAttemptCount,
+            cancellationToken);
+
+        if (row is null)
+        {
+            return false;
+        }
+
+        row.Message = message;
+        await SaveChangesAsync(cancellationToken);
+        return true;
     }
 
     public async Task<bool> TryRecordReminderOutcomeAsync(

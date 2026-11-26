@@ -176,7 +176,7 @@ public class OverdueNotificationConsumerTests
         row.Message.Should()
             .Contain($"Dear {@event.ClientName},")
             .And.Contain($"This is a reminder that invoice {@event.InvoiceNumber} is now overdue.")
-            .And.Contain($"Amount due: {CurrencyFormatter.Format(@event.TotalAmount)}")
+            .And.Contain($"Amount due: {CurrencyFormatter.Format(1000m)}")
             .And.Contain($"Due date: {@event.DueDate:yyyy-MM-dd}")
             .And.Contain("Payment details: Bank: 123-456")
             .And.Contain("Please arrange payment as soon as possible. A copy of the invoice is attached for your reference.")

@@ -5,7 +5,6 @@ using InvoiceTracker.Application.Invoices.Common;
 using InvoiceTracker.Domain.Enums;
 using InvoiceTracker.Domain.Exceptions;
 using MediatR;
-using Microsoft.EntityFrameworkCore;
 
 namespace InvoiceTracker.Application.Invoices.Commands.CancelInvoice;
 
@@ -25,18 +24,20 @@ public class CancelInvoiceCommandHandler : IRequestHandler<CancelInvoiceCommand,
         var businessId = _currentUserService.BusinessId!.Value;
 
         var invoice = await _dbContext.Invoices
-            .Include(i => i.LineItems)
+            .WithDetails()
             .GetForBusinessOrThrowAsync(request.Id, businessId, "Invoice not found.", cancellationToken);
 
-        // Per the status workflow: Draft/Unpaid/Overdue can be cancelled — never once Paid,
-        // and Cancelled is terminal. TransitionTo encodes this centrally (see Invoice.cs).
+        // Per the status workflow: Draft/Unpaid/Overdue can be cancelled, and only while no money
+        // is recorded against the invoice. TransitionTo encodes this centrally (see Invoice.cs).
         try
         {
             invoice.TransitionTo(InvoiceStatus.Cancelled);
         }
         catch (InvalidInvoiceStatusTransitionException)
         {
-            throw new BadRequestException("Only a Draft, Unpaid, or Overdue invoice can be cancelled.");
+            throw new BadRequestException(invoice.AmountPaid > 0
+                ? "An invoice with a recorded payment cannot be cancelled. Void its payments first."
+                : "Only a Draft, Unpaid, or Overdue invoice can be cancelled.");
         }
 
         invoice.LastModifiedDate = DateTime.UtcNow;

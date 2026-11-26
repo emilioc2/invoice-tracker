@@ -24,7 +24,7 @@ public class UpdateInvoiceCommandHandler : IRequestHandler<UpdateInvoiceCommand,
         var businessId = _currentUserService.BusinessId!.Value;
 
         var invoice = await _dbContext.Invoices
-            .Include(i => i.LineItems)
+            .WithDetails()
             .GetForBusinessOrThrowAsync(request.Id, businessId, "Invoice not found.", cancellationToken);
 
         // Edit lock (not a status transition — Status never changes here), per CLAUDE.md's

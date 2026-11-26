@@ -28,6 +28,8 @@ const BASE_INVOICE: Invoice = {
   taxRate: 0,
   taxAmount: 0,
   total: 100,
+  amountPaid: 0,
+  balanceDue: 100,
   notes: "",
   lastModifiedDate: "2026-01-01T00:00:00Z",
   archivedAt: null,

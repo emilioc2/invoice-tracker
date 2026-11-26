@@ -112,8 +112,8 @@ public class OverdueInvoiceScannerService : BackgroundService
 
         var now = _timeProvider.GetUtcNow().UtcDateTime;
         // Date-only due dates are stored as midnight UTC, so an invoice is overdue only once its due
-        // date has fully passed. .Date preserves Kind = Utc, which Npgsql requires for timestamptz.
-        var startOfTodayUtc = now.Date;
+        // date has fully passed.
+        var startOfTodayUtc = Invoice.OverdueCutoff(now);
 
         await using var transaction = await dbContext.BeginTransactionAsync(cancellationToken);
 
@@ -135,7 +135,7 @@ public class OverdueInvoiceScannerService : BackgroundService
         {
             // Legality is centralized in Invoice.TransitionTo (see architecture.md's "Domain
             // invariants: centralized status transitions") — this guards the only legal starting
-            // status for this transition even though the claim above already filters to Unpaid.
+            // status for this transition even though the claim above already filters to eligible ones.
             invoice.TransitionTo(InvoiceStatus.Overdue);
             invoice.LastModifiedDate = now;
 

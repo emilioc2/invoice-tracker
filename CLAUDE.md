@@ -22,8 +22,9 @@ These are authoritative. If this file conflicts with them, they win; update this
 - **Memberships:** one identity can belong to several businesses through `UserBusinessMembership` (role + status per business). Each token is scoped to one business.
 - **CQRS:** one command/query and handler per use case. Controllers only call `_mediator.Send(...)`. Validation runs in the `ValidationBehavior` pipeline.
 - **Status changes** go through each entity's `TransitionTo` method; `Status` setters are private.
-- **Invoice workflow:** `Draft → Unpaid → Overdue`, `Unpaid/Overdue → Paid`, `Draft/Unpaid/Overdue → Cancelled`. `Paid` cannot be cancelled; `Cancelled` is terminal.
-- **Overdue:** only once the due date has fully passed (`DueDate` before today 00:00 UTC).
+- **Invoice workflow:** `Draft → Unpaid → Overdue`; part payment gives `PartiallyPaid` (`Overdue` takes priority and stays `Overdue`); full payment gives `Paid`; voiding a payment can move `Paid`/`PartiallyPaid` back to `Unpaid`, `PartiallyPaid` or `Overdue`; `Draft/Unpaid/Overdue → Cancelled` only with no live payments. `Cancelled` is terminal. Because `Paid → Unpaid` is legal, handlers such as Send must check the starting status explicitly.
+- **Overdue:** `Unpaid` or `PartiallyPaid`, only once the due date has fully passed (`DueDate` before today 00:00 UTC).
+- **Payments:** a `Payment` ledger, never deleted; `Invoice.AmountPaid` is updated in the same transaction. Any member records payments (idempotency key required); only the Owner voids, with a reason. Archived invoices are frozen. Totals are rounded to 2 dp at each step. Known issue: line item quantity, price or tax rate with extra decimals can make a draft's total drift on re-save.
 - **Edit lock:** invoices are editable only while `Draft`. `IssueDate` is set when sent and never edited.
 - **Soft delete:** never hard-delete. Invoices use `ArchivedAt`; clients use `Status = Removed`.
 - **Users:** the Owner (shown as "Admin" in the UI) can deactivate and reactivate Staff memberships, never their own. One Owner per business.
@@ -69,11 +70,10 @@ One roadmap step at a time, in this order. Don't bundle steps.
 
 ## Roadmap (agreed with the owner)
 
-Done: cancel Overdue invoices; no reminder for cancelled, paid or archived invoices; Overdue only after the due date passes; concurrency control on `Invoice` (step 3); reminder retry (step 4); running multiple API instances (step 5); account lockout (step 6).
+Done: cancel Overdue invoices; no reminder for cancelled, paid or archived invoices; Overdue only after the due date passes; concurrency control on `Invoice` (step 3); reminder retry (step 4); running multiple API instances (step 5); account lockout (step 6); partial payments and voiding (step 8).
 
 Next, in order (numbers match the full plan):
 
-8. **Partial payments** (before 7): payment ledger; new `PartiallyPaid` status plus badge, with `Overdue` taking priority; reminders and dashboard use the balance due; any member records payments, only the Owner voids them (which is how a Paid invoice is reverted); cancel blocked while payments exist.
 7. **Token storage** (last): short-lived access token in memory, rotating refresh token in an HttpOnly cookie, assuming a custom domain. Must work locally on `localhost`. **May be merged and pushed but must not be deployed until the domain exists:** first disable Vercel auto-deploy and pin the server to an earlier image tag.
 
 Full analysis: `~/.claude/plans/theres-a-couple-of-majestic-wave-of-36251b9e-90cf-4c9b-9150-3f53bb5218ca.md` (local to the owner's machine).

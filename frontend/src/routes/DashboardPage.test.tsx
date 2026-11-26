@@ -17,6 +17,7 @@ const SUMMARY: DashboardSummary = {
   countsByStatus: [
     { status: "Draft", count: 1 },
     { status: "Unpaid", count: 3 },
+    { status: "PartiallyPaid", count: 4 },
     { status: "Overdue", count: 2 },
     { status: "Paid", count: 5 },
     { status: "Cancelled", count: 0 },

@@ -72,6 +72,7 @@ public class ResendInvoiceEmailCommandHandlerTests
     [InlineData(InvoiceStatus.Overdue)]
     [InlineData(InvoiceStatus.Paid)]
     [InlineData(InvoiceStatus.Cancelled)]
+    [InlineData(InvoiceStatus.PartiallyPaid)]
     public async Task NonDraftInvoice_ResendSucceeds_WithoutMutatingStatus(InvoiceStatus startingStatus)
     {
         using var db = TestApplicationDbContext.Create();

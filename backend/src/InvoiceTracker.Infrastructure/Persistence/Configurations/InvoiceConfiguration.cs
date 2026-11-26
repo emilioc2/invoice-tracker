@@ -30,6 +30,7 @@ public class InvoiceConfiguration : IEntityTypeConfiguration<Invoice>
         builder.Property(i => i.TaxRate).HasColumnType("numeric(5,4)");
         builder.Property(i => i.TaxAmount).HasColumnType("numeric(18,2)");
         builder.Property(i => i.Total).HasColumnType("numeric(18,2)");
+        builder.Property(i => i.AmountPaid).HasColumnType("numeric(18,2)").HasDefaultValue(0m);
 
         builder.Property(i => i.Notes).HasMaxLength(2000);
         builder.Property(i => i.PaymentDetails).HasMaxLength(2000);
@@ -43,10 +44,16 @@ public class InvoiceConfiguration : IEntityTypeConfiguration<Invoice>
             .HasForeignKey(li => li.InvoiceId)
             .OnDelete(DeleteBehavior.Cascade);
 
+        // Payments are never deleted, so nothing cascades to them.
+        builder.HasMany(i => i.Payments)
+            .WithOne()
+            .HasForeignKey(p => p.InvoiceId)
+            .OnDelete(DeleteBehavior.Restrict);
+
         // The overdue scanner's claim spans all businesses, so the BusinessId-led index below cannot
         // serve it.
         builder.HasIndex(i => i.DueDate)
-            .HasFilter("\"Status\" = 'Unpaid' AND \"ArchivedAt\" IS NULL");
+            .HasFilter("\"Status\" IN ('Unpaid', 'PartiallyPaid') AND \"ArchivedAt\" IS NULL");
 
         // Hit by the filtered invoice list endpoint and the dashboard summary.
         builder.HasIndex(i => new { i.BusinessId, i.Status, i.DueDate });

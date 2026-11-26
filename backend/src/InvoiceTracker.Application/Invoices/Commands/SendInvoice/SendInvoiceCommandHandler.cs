@@ -3,9 +3,7 @@ using InvoiceTracker.Application.Common.Interfaces;
 using InvoiceTracker.Application.Common.Persistence;
 using InvoiceTracker.Application.Invoices.Common;
 using InvoiceTracker.Domain.Enums;
-using InvoiceTracker.Domain.Exceptions;
 using MediatR;
-using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 
 namespace InvoiceTracker.Application.Invoices.Commands.SendInvoice;
@@ -49,17 +47,16 @@ public class SendInvoiceCommandHandler : IRequestHandler<SendInvoiceCommand, Sen
         var businessId = _currentUserService.BusinessId!.Value;
 
         var invoice = await _dbContext.Invoices
-            .Include(i => i.LineItems)
+            .WithDetails()
             .GetForBusinessOrThrowAsync(request.Id, businessId, "Invoice not found.", cancellationToken);
 
-        try
-        {
-            invoice.TransitionTo(InvoiceStatus.Unpaid);
-        }
-        catch (InvalidInvoiceStatusTransitionException)
+        // Checked here, not left to TransitionTo: voiding a payment also leads to Unpaid.
+        if (invoice.Status != InvoiceStatus.Draft)
         {
             throw new BadRequestException("Only Draft invoices can be sent.");
         }
+
+        invoice.TransitionTo(InvoiceStatus.Unpaid);
 
         var now = DateTime.UtcNow;
         invoice.IssueDate = now;

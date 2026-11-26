@@ -1,14 +1,15 @@
 import { QueryClientProvider } from "@tanstack/react-query";
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AuthProvider } from "@/context/AuthContext";
 import { InvoiceDetailPage } from "@/routes/InvoiceDetailPage";
+import { todayLocalDateOnly } from "@/lib/utils";
 import { server } from "@/test/server";
 import { createTestQueryClient, seedAuthenticatedSession } from "@/test/test-utils";
-import type { Invoice } from "@/types/invoice";
+import type { Invoice, Payment } from "@/types/invoice";
 
 // Covers the new Send/Resend email-delivery slice described in architecture.md's "Invoice
 // send/resend email delivery" section: the Resend button's visibility by status, that a
@@ -42,6 +43,9 @@ function buildInvoice(overrides: Partial<Invoice> = {}): Invoice {
     taxRate: 0,
     taxAmount: 0,
     total: 100,
+    amountPaid: 0,
+    balanceDue: 100,
+    payments: [],
     notes: "",
     paymentDetails: null,
     lastModifiedDate: "2026-01-01T00:00:00Z",
@@ -299,5 +303,246 @@ describe("InvoiceDetailPage — 409 conflict", () => {
     expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Mark paid" })).not.toBeInTheDocument();
     expect(markPaidCalls).toBe(1);
+  });
+});
+
+function buildPayment(overrides: Partial<Payment> = {}): Payment {
+  return {
+    id: "payment-1",
+    amount: 40,
+    paidAt: "2026-01-10",
+    method: "EFT",
+    reference: null,
+    createdAt: "2026-01-10T08:00:00Z",
+    voidedAt: null,
+    voidReason: null,
+    ...overrides,
+  };
+}
+
+function buildPartlyPaid(overrides: Partial<Invoice> = {}): Invoice {
+  return buildInvoice({
+    status: "PartiallyPaid",
+    amountPaid: 40,
+    balanceDue: 60,
+    payments: [buildPayment()],
+    ...overrides,
+  });
+}
+
+describe("InvoiceDetailPage — payment actions", () => {
+  beforeEach(() => {
+    seedAuthenticatedSession();
+  });
+
+  it.each(["Unpaid", "PartiallyPaid", "Overdue"] as const)(
+    "offers Record payment and Mark paid for a %s invoice",
+    async (status) => {
+      renderDetailPage(buildInvoice({ status }));
+
+      expect(await screen.findByRole("button", { name: "Record payment" })).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Mark paid" })).toBeInTheDocument();
+    },
+  );
+
+  it.each(["Draft", "Paid", "Cancelled"] as const)(
+    "offers neither for a %s invoice",
+    async (status) => {
+      renderDetailPage(buildInvoice({ status }));
+
+      expect(await screen.findByText("INV-0001")).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Record payment" })).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Mark paid" })).not.toBeInTheDocument();
+    },
+  );
+
+  it("hides every payment action on an archived invoice", async () => {
+    renderDetailPage(buildPartlyPaid({ archivedAt: "2026-01-20T00:00:00Z" }));
+
+    expect(await screen.findByText("Payment history")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /record payment|mark paid|void/i })).toBeNull();
+  });
+
+  it("hides Cancel and shows one extra badge for a partly paid Overdue invoice", async () => {
+    renderDetailPage(buildPartlyPaid({ status: "Overdue" }));
+
+    expect(await screen.findByText("Overdue")).toBeInTheDocument();
+    expect(screen.getByText("Partially paid")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /cancel invoice/i })).not.toBeInTheDocument();
+  });
+
+  it("lists voided payments with their reason and no Void button", async () => {
+    renderDetailPage(
+      buildInvoice({
+        status: "Unpaid",
+        payments: [
+          buildPayment({ voidedAt: "2026-01-11T00:00:00Z", voidReason: "Wrong invoice" }),
+        ],
+      }),
+    );
+
+    expect(await screen.findByText("Voided")).toBeInTheDocument();
+    expect(screen.getByText(/wrong invoice/i)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /void/i })).not.toBeInTheDocument();
+  });
+});
+
+describe("InvoiceDetailPage — Record payment dialog", () => {
+  beforeEach(() => {
+    seedAuthenticatedSession();
+  });
+
+  async function openDialog() {
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: "Record payment" }));
+    const dialog = within(screen.getByRole("dialog"));
+    const submit = async (amount: string) => {
+      await user.clear(dialog.getByLabelText("Amount"));
+      await user.type(dialog.getByLabelText("Amount"), amount);
+      await user.click(dialog.getByRole("button", { name: "Record payment" }));
+    };
+    return { user, dialog, submit };
+  }
+
+  it.each([
+    ["0", "Amount must be greater than 0."],
+    ["60.01", /can't exceed the balance due/],
+    ["1.005", "Amount can have at most 2 decimal places."],
+  ])("blocks an amount of %s", async (amount, message) => {
+    renderDetailPage(buildPartlyPaid());
+    // No POST handler: MSW fails any request that gets through.
+    const { dialog, submit } = await openDialog();
+    await submit(amount);
+
+    expect(await dialog.findByText(message)).toBeInTheDocument();
+  });
+
+  it("blocks a payment date after today", async () => {
+    renderDetailPage(buildPartlyPaid());
+    const { dialog, submit } = await openDialog();
+    fireEvent.change(dialog.getByLabelText("Payment date"), { target: { value: "2999-01-01" } });
+    await submit("10");
+
+    expect(await dialog.findByText(/can't be later than today/)).toBeInTheDocument();
+  });
+
+  describe("when the local date is ahead of the UTC date", () => {
+    afterEach(() => {
+      vi.useRealTimers();
+      vi.unstubAllEnvs();
+    });
+
+    it("defaults, caps and sends the local date", async () => {
+      // 00:30 on 11 March in Johannesburg (UTC+2) is still 10 March in UTC.
+      vi.stubEnv("TZ", "Africa/Johannesburg");
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(new Date("2026-03-10T22:30:00Z"));
+      const bodies: Array<Record<string, unknown>> = [];
+      renderDetailPage(buildPartlyPaid());
+      server.use(
+        http.post("*/api/invoices/:id/payments", async ({ request }) => {
+          bodies.push((await request.json()) as Record<string, unknown>);
+          return HttpResponse.json(buildPartlyPaid());
+        }),
+      );
+
+      const { dialog, submit } = await openDialog();
+      const dateInput = dialog.getByLabelText("Payment date");
+      expect(dateInput).toHaveValue("2026-03-11");
+      expect(dateInput).toHaveAttribute("max", "2026-03-11");
+
+      await submit("10");
+      await waitFor(() => expect(bodies).toHaveLength(1));
+      expect(bodies[0].paidAt).toBe("2026-03-11");
+    });
+  });
+
+  it("reuses the idempotency key on retry and uses a new one for a new dialog", async () => {
+    const bodies: Array<Record<string, unknown>> = [];
+    renderDetailPage(buildPartlyPaid());
+    server.use(
+      http.post("*/api/invoices/:id/payments", async ({ request }) => {
+        bodies.push((await request.json()) as Record<string, unknown>);
+        return bodies.length === 1
+          ? HttpResponse.json({ title: "Server unavailable." }, { status: 500 })
+          : HttpResponse.json(buildPartlyPaid());
+      }),
+    );
+
+    const first = await openDialog();
+    await first.submit("60");
+    expect(await first.dialog.findByText("Server unavailable.")).toBeInTheDocument();
+    await first.user.click(first.dialog.getByRole("button", { name: "Record payment" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+
+    const second = await openDialog();
+    await second.submit("5.5");
+    await waitFor(() => expect(bodies).toHaveLength(3));
+
+    expect(bodies[0]).toMatchObject({ amount: 60, paidAt: todayLocalDateOnly() });
+    expect(bodies[0]).not.toHaveProperty("method");
+    expect(bodies[0].idempotencyKey).toMatch(/^[0-9a-f-]{36}$/);
+    expect(bodies[1].idempotencyKey).toBe(bodies[0].idempotencyKey);
+    expect(bodies[2].idempotencyKey).not.toBe(bodies[0].idempotencyKey);
+  });
+
+  it("on 409, closes the dialog, shows the title and refetches", async () => {
+    let invoice = buildPartlyPaid();
+    renderDetailPage(invoice);
+    server.use(
+      http.get("*/api/invoices/:id", () => HttpResponse.json(invoice)),
+      http.post("*/api/invoices/:id/payments", () => {
+        invoice = buildInvoice({ status: "Paid", amountPaid: 100, balanceDue: 0 });
+        return HttpResponse.json({ title: CONFLICT_TITLE }, { status: 409 });
+      }),
+    );
+
+    const { submit } = await openDialog();
+    await submit("10");
+
+    expect(await screen.findByText(CONFLICT_TITLE)).toBeInTheDocument();
+    expect(await screen.findByText("Paid")).toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+});
+
+describe("InvoiceDetailPage — Void payment", () => {
+  it("is not offered to Staff", async () => {
+    seedAuthenticatedSession({
+      userId: "user-2",
+      businessId: "business-1",
+      email: "staff@example.com",
+      role: "Staff",
+      mustChangePassword: false,
+    });
+    renderDetailPage(buildPartlyPaid());
+
+    expect(await screen.findByText("Payment history")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /void/i })).not.toBeInTheDocument();
+  });
+
+  it("lets the Owner void only with a reason", async () => {
+    seedAuthenticatedSession();
+    const reasons: unknown[] = [];
+    renderDetailPage(buildPartlyPaid());
+    server.use(
+      http.post("*/api/invoices/:id/payments/payment-1/void", async ({ request }) => {
+        reasons.push(await request.json());
+        return HttpResponse.json(buildInvoice({ status: "Unpaid" }));
+      }),
+    );
+
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: /^void payment of/i }));
+    const dialog = within(screen.getByRole("dialog"));
+    await user.click(dialog.getByRole("button", { name: "Void payment" }));
+    expect(await dialog.findByText("Reason is required.")).toBeInTheDocument();
+    expect(reasons).toHaveLength(0);
+
+    await user.type(dialog.getByLabelText("Reason"), "Entered twice");
+    await user.click(dialog.getByRole("button", { name: "Void payment" }));
+
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(reasons).toEqual([{ reason: "Entered twice" }]);
   });
 });

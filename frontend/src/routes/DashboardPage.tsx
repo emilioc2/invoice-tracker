@@ -44,8 +44,8 @@ export function DashboardPage() {
               </div>
             ))}
           </div>
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-3 lg:grid-cols-5">
-            {Array.from({ length: 5 }).map((_, index) => (
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-3 lg:grid-cols-6">
+            {Array.from({ length: 6 }).map((_, index) => (
               <div key={index} className="space-y-3 rounded-lg border border-border p-4">
                 <Skeleton className="h-5 w-16 rounded-full" />
                 <Skeleton className="h-6 w-10" />
@@ -61,7 +61,7 @@ export function DashboardPage() {
             <div className="rounded-lg border border-border p-6">
               <p className="text-sm text-muted-foreground">Outstanding total</p>
               <p className="mt-2 text-3xl font-semibold">{formatCurrency(data.outstandingTotal)}</p>
-              <p className="mt-1 text-xs text-muted-foreground">Sum of Unpaid + Overdue invoices</p>
+              <p className="mt-1 text-xs text-muted-foreground">Balance due on Unpaid, Partially paid and Overdue invoices</p>
             </div>
 
             <button
@@ -90,7 +90,7 @@ export function DashboardPage() {
 
           <div className="space-y-3">
             <h2 className="text-lg font-medium">Invoices by status</h2>
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-3 lg:grid-cols-5">
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-3 lg:grid-cols-6">
               {data.countsByStatus.map(({ status, count }) => (
                 <button
                   key={status}

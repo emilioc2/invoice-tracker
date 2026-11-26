@@ -15,7 +15,59 @@ namespace InvoiceTracker.UnitTests.Invoices;
 public class MarkInvoicePaidCommandHandlerTests
 {
     [Theory]
+    [InlineData(InvoiceStatus.PartiallyPaid)]
+    [InlineData(InvoiceStatus.Overdue)]
+    public async Task AfterAPartPayment_RecordsOnePaymentForTheBalance(InvoiceStatus status)
+    {
+        using var s = await PaymentScenario.CreateAsync(status, paid: 400m);
+
+        var result = await new MarkInvoicePaidCommandHandler(s.Db, s.User, s.Clock)
+            .Handle(new MarkInvoicePaidCommand(s.Invoice.Id), CancellationToken.None);
+
+        result.Status.Should().Be(nameof(InvoiceStatus.Paid));
+        result.AmountPaid.Should().Be(1000m);
+        result.BalanceDue.Should().Be(0m);
+        result.Payments.Should().HaveCount(2);
+        var added = s.Db.Payments.Single(p => p.Amount == 600m);
+        added.PaidAt.Should().Be(PaymentScenario.Today);
+        added.Method.Should().BeNull();
+        added.Reference.Should().BeNull();
+        added.IdempotencyKey.Should().NotBeEmpty();
+        added.RecordedByUserId.Should().Be(s.User.UserId);
+        added.BusinessId.Should().Be(s.Business.Id);
+    }
+
+    [Fact]
+    public async Task ZeroBalance_RecordsNoPayment()
+    {
+        using var s = await PaymentScenario.CreateAsync(InvoiceStatus.Unpaid);
+        s.Invoice.Total = 0m;
+        await s.Db.SaveChangesAsync();
+
+        var result = await new MarkInvoicePaidCommandHandler(s.Db, s.User, s.Clock)
+            .Handle(new MarkInvoicePaidCommand(s.Invoice.Id), CancellationToken.None);
+
+        result.Status.Should().Be(nameof(InvoiceStatus.Paid));
+        result.Payments.Should().BeEmpty();
+        s.Db.Payments.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task ArchivedInvoice_IsRejected()
+    {
+        using var s = await PaymentScenario.CreateAsync(InvoiceStatus.Unpaid, archived: true);
+
+        var act = () => new MarkInvoicePaidCommandHandler(s.Db, s.User, s.Clock)
+            .Handle(new MarkInvoicePaidCommand(s.Invoice.Id), CancellationToken.None);
+
+        await act.Should().ThrowAsync<BadRequestException>();
+        s.Invoice.Status.Should().Be(InvoiceStatus.Unpaid);
+        s.Db.Payments.Should().BeEmpty();
+    }
+
+    [Theory]
     [InlineData(InvoiceStatus.Unpaid)]
+    [InlineData(InvoiceStatus.PartiallyPaid)]
     [InlineData(InvoiceStatus.Overdue)]
     public async Task UnpaidOrOverdueInvoice_IsMarkedPaidSuccessfully(InvoiceStatus startingStatus)
     {

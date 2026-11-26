@@ -3,15 +3,18 @@ using InvoiceTracker.Application.Invoices.Commands.ArchiveInvoice;
 using InvoiceTracker.Application.Invoices.Commands.CancelInvoice;
 using InvoiceTracker.Application.Invoices.Commands.CreateInvoice;
 using InvoiceTracker.Application.Invoices.Commands.MarkInvoicePaid;
+using InvoiceTracker.Application.Invoices.Commands.RecordPayment;
 using InvoiceTracker.Application.Invoices.Commands.ResendInvoiceEmail;
 using InvoiceTracker.Application.Invoices.Commands.SendInvoice;
 using InvoiceTracker.Application.Invoices.Commands.UpdateInvoice;
+using InvoiceTracker.Application.Invoices.Commands.VoidPayment;
 using InvoiceTracker.Application.Invoices.Common;
 using InvoiceTracker.Application.Invoices.Queries.GetInvoiceById;
 using InvoiceTracker.Application.Invoices.Queries.GetInvoicePdf;
 using InvoiceTracker.Application.Invoices.Queries.ListInvoices;
 using InvoiceTracker.Domain.Enums;
 using MediatR;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 
 namespace InvoiceTracker.Api.Controllers;
@@ -100,6 +103,25 @@ public class InvoicesController : ControllerBase
         return Ok(result);
     }
 
+    [HttpPost("{id:guid}/payments")]
+    public async Task<ActionResult<InvoiceDto>> RecordPayment(
+        Guid id, RecordPaymentRequest request, CancellationToken cancellationToken)
+    {
+        var command = new RecordPaymentCommand(
+            id, request.Amount, request.PaidAt, request.Method, request.Reference, request.IdempotencyKey);
+        var result = await _mediator.Send(command, cancellationToken);
+        return Ok(result);
+    }
+
+    [HttpPost("{id:guid}/payments/{paymentId:guid}/void")]
+    [Authorize(Roles = "Owner")]
+    public async Task<ActionResult<InvoiceDto>> VoidPayment(
+        Guid id, Guid paymentId, VoidPaymentRequest request, CancellationToken cancellationToken)
+    {
+        var result = await _mediator.Send(new VoidPaymentCommand(id, paymentId, request.Reason), cancellationToken);
+        return Ok(result);
+    }
+
     [HttpPost("{id:guid}/cancel")]
     public async Task<ActionResult<InvoiceDto>> Cancel(Guid id, CancellationToken cancellationToken)
     {
@@ -117,6 +139,11 @@ public class InvoicesController : ControllerBase
 
 public record CreateInvoiceRequest(
     Guid ClientId, DateTime DueDate, decimal TaxRate, string? Notes, List<InvoiceLineItemRequest> LineItems, string? PaymentDetails = null);
+
+public record RecordPaymentRequest(
+    decimal Amount, DateOnly? PaidAt, string? Method, string? Reference, Guid? IdempotencyKey);
+
+public record VoidPaymentRequest(string? Reason);
 
 public record UpdateInvoiceRequest(
     Guid ClientId, DateTime DueDate, decimal TaxRate, string? Notes, List<InvoiceLineItemRequest> LineItems, string? PaymentDetails = null);

@@ -2,7 +2,7 @@
 
 ## Overview
 
-Eternity Invoicing is a multi-tenant web application that allows businesses to manage clients and invoices, track payment status through a defined workflow, and automatically trigger notifications when invoices become overdue.
+Eternity Invoicing is a multi-tenant web application that allows businesses to manage clients and invoices, record full and partial payments, track payment status through a defined workflow, and automatically trigger notifications when invoices become overdue.
 
 ## Tech & infrastructure decisions
 
@@ -26,26 +26,109 @@ Eternity Invoicing is a multi-tenant web application that allows businesses to m
 - **User identity** (credential store, via ASP.NET Core Identity) — `Id, Email (globally unique), PasswordHash, MustChangePassword`. One identity row per real-world person, regardless of how many businesses they belong to — `Email` is globally unique at this layer (enforced by Identity's `NormalizedUserName` unique index, since username = email here), which is what makes one email usable across multiple business memberships instead of colliding on a second registration. `MustChangePassword` lives here, not on the membership below, because a temp password is a property of the one credential an identity has — not of any particular business membership — see "Multi-business membership" for the full reasoning.
 - **UserBusinessMembership** — `Id, UserId (the identity above), BusinessId, Role (Owner | Staff), Status, StatusChangedAt`. No `Email` field of its own — `Email` lives solely on the identity (see above) and is unique there; anything needing to display a membership's email (e.g. the Users list) joins via `UserId`, rather than carrying a second copy that could drift. One row per (person, business) pair — this is what used to be modeled as a single 1:1 `User` row before multi-business membership was introduced (see "Multi-business membership" below for the full model, the migration from the old shape, and why `Role`/`Status` live here rather than on the identity). `Status` is a `UserStatus` enum (`Active | Deactivated`), changed only via the guarded `UserBusinessMembership.TransitionTo(UserStatus)` domain method (see `architecture.md`'s "Domain invariants: centralized status transitions"); it defaults to `Active`. An Owner can transition a Staff membership in their own business to `Deactivated`, which blocks logins *for that business* immediately (a deactivated membership in Business A has no effect on the same identity's membership in Business B, if any) — but, per the Auth row above, does not revoke a JWT already scoped to that business and issued before the change; it remains valid until it expires. This transition is reversible: an Owner can later transition a `Deactivated` Staff membership in their business back to `Active` (reactivation). `StatusChangedAt` is set by `TransitionTo` on every transition. An Owner can never deactivate their own membership — see Permissions below. **Note:** the `Owner` role is displayed to end users in the UI as "Admin" (a display-only label change, unaffected by this restructuring) — the internal role identifier and the persisted `"Owner"` string are unchanged.
 - **Client** — the business's customer being invoiced. `Id, BusinessId, Name, Email, Phone, Address, CreatedAtDate, LastModifiedDate, Status, StatusChangedAt`. `Status` is a `ClientStatus` enum (`Active | Removed`), changed only via the guarded `Client.TransitionTo(ClientStatus)` domain method (see `architecture.md`'s "Domain invariants: centralized status transitions"); it defaults to `Active`. The only legal transition is `Active → Removed` (user-facing "Remove") — there is no reverse transition; a removed client cannot currently be restored. `StatusChangedAt` (non-nullable `DateTime`) is set by `TransitionTo` on every transition and records when the client's status last changed, replacing the former nullable `ArchivedAt` timestamp — kept separate from `LastModifiedDate`, which bumps on any field edit, not specifically a status change.
-- **Invoice** — `Id, BusinessId, ClientId, InvoiceNumber, CreatedAtDate, IssueDate (nullable), DueDate, Status, Subtotal, TaxRate, TaxAmount, Total, Notes, PaymentDetails, LastModifiedDate, ArchivedAt`. `InvoiceNumber` is auto-incrementing *per business* (e.g. `INV-0001`, `INV-0002`, each business starts its own sequence) — needs a per-business counter generated transactionally: a `BusinessInvoiceCounter` row (one per business) incremented under row-level locking within the same transaction as invoice creation, to avoid race conditions when multiple Staff users create invoices concurrently. (A native Postgres sequence per business was considered and rejected: it would mean dynamically running `CREATE SEQUENCE` on every business registration, which doesn't fit a system where tenants are created at runtime.) Tax is calculated at the invoice level (single `TaxRate`/`TaxAmount` against the subtotal), not per line item. `ArchivedAt` follows the same nullable-timestamp pattern as Client. `CreatedAtDate` is set at row creation (while still `Draft`) for audit purposes. `IssueDate` is `null` while `Draft` and is never directly editable by the business — it's set automatically, and becomes immutable, the moment the invoice is sent (`Draft → Unpaid`); `DueDate` remains editable like other fields only while still `Draft`, per the existing edit-lock rule. `PaymentDetails` is nullable free-text, mirroring `Business.PaymentDetails`: when an invoice is created, it is populated from the business's *current* `PaymentDetails` value at that moment, unless the caller explicitly supplies an override at creation time; once set, it does not retroactively track later changes to the business's default — the same "fixed once set" treatment the system already applies to other invoice state (e.g. `IssueDate` once sent). Like other invoice content, it remains editable only while the invoice is still `Draft`, per the existing edit-lock rule — once sent, it is locked along with line items/due date/client. When populated (whether from the snapshot or an explicit override) it appears on the invoice PDF and in the Send/Resend and overdue-reminder email bodies (see "Invoice email delivery" below); when null/empty, nothing renders for it anywhere.
+- **Invoice** — `Id, BusinessId, ClientId, InvoiceNumber, CreatedAtDate, IssueDate (nullable), DueDate, Status, Subtotal, TaxRate, TaxAmount, Total, AmountPaid, Notes, PaymentDetails, LastModifiedDate, ArchivedAt`. `InvoiceNumber` is auto-incrementing *per business* (e.g. `INV-0001`, `INV-0002`, each business starts its own sequence) — needs a per-business counter generated transactionally: a `BusinessInvoiceCounter` row (one per business) incremented under row-level locking within the same transaction as invoice creation, to avoid race conditions when multiple Staff users create invoices concurrently. (A native Postgres sequence per business was considered and rejected: it would mean dynamically running `CREATE SEQUENCE` on every business registration, which doesn't fit a system where tenants are created at runtime.) Tax is calculated at the invoice level (single `TaxRate`/`TaxAmount` against the subtotal), not per line item. Every computed money value (`LineTotal`, `Subtotal`, `TaxAmount`, `Total`) is rounded to 2 decimals, midpoints away from zero; balance checks use the stored values. `ArchivedAt` follows the same nullable-timestamp pattern as Client. `CreatedAtDate` is set at row creation (while still `Draft`) for audit purposes. `IssueDate` is `null` while `Draft` and is never directly editable by the business — it's set automatically, and becomes immutable, the moment the invoice is sent (`Draft → Unpaid`). `AmountPaid` (default 0) is the sum of the invoice's non-voided payments (see "Partial payments" below); the **balance due** is `Total − AmountPaid` and is derived, not stored. `DueDate` remains editable like other fields only while still `Draft`, per the existing edit-lock rule. `PaymentDetails` is nullable free-text, mirroring `Business.PaymentDetails`: when an invoice is created, it is populated from the business's *current* `PaymentDetails` value at that moment, unless the caller explicitly supplies an override at creation time; once set, it does not retroactively track later changes to the business's default — the same "fixed once set" treatment the system already applies to other invoice state (e.g. `IssueDate` once sent). Like other invoice content, it remains editable only while the invoice is still `Draft`, per the existing edit-lock rule — once sent, it is locked along with line items/due date/client. When populated (whether from the snapshot or an explicit override) it appears on the invoice PDF and in the Send/Resend and overdue-reminder email bodies (see "Invoice email delivery" below); when null/empty, nothing renders for it anywhere.
 - **InvoiceLineItem** — `Id, InvoiceId, Description, Quantity, UnitPrice, LineTotal`
+- **Payment** — one entry in an invoice's payment ledger: money the business records as received. `Id, BusinessId, InvoiceId, Amount, PaidAt (date), Method (optional), Reference (optional), IdempotencyKey, RecordedByUserId (nullable), CreatedAt, VoidedAt (nullable), VoidedByUserId (nullable), VoidReason (nullable)`. A payment is never deleted; a mistake is corrected by **voiding** it, which sets the three `Void...` fields and keeps the row. `RecordedByUserId` and `VoidedByUserId` are user identity ids. `RecordedByUserId` is null only for payments created by the migration of invoices that were already `Paid`. See "Partial payments" below.
 - **Notification** — record of an email-based notification sent to a client: an overdue reminder (automatic, via the Kafka pipeline) or an invoice-sent/resent copy (manual, via Send/Resend — see "Invoice email delivery" below). `Id, InvoiceId, NotificationType (OverdueReminder | InvoiceSent), Status (Pending | Sent | Failed), SentAt (nullable), Channel, Message, SourceEventId, AttemptCount, NextAttemptAt (nullable), LockedUntil (nullable)`. The last three drive automatic retry of overdue reminders (see "Overdue reminder delivery and retry" below): `AttemptCount` (default 0) counts the delivery attempts claimed so far, `NextAttemptAt` is the earliest time of the next automatic attempt (null means no automatic attempt will follow), and `LockedUntil` is the expiry of the current claim on the row (the **lease**). `InvoiceSent` rows are never retried automatically. `SourceEventId` (unique) ties the notification back to what triggered it: the Kafka event's `eventId` for an `OverdueReminder`, or a freshly generated `Guid` per attempt for an `InvoiceSent` row (Send and Resend each generate their own `SourceEventId` — there is no Kafka event on this path). The row is inserted as `Pending` *before* the send is attempted, not after, in both cases — so a crash between sending and recording never silently loses the fact that an attempt was made. For an `OverdueReminder`, a repeated attempt after such a crash is protected against a duplicate email by the provider idempotency key (see "Overdue reminder delivery and retry" below). See `architecture.md`'s overdue-notification pipeline and "Invoice send/resend email delivery" sections for the full sequences.
 
 ### Status workflow
-`Draft → Unpaid` (manual, business finalizes/sends — this is also the moment `IssueDate` is set) → `Unpaid → Overdue` (automatic, background job once the invoice's due date has fully passed unpaid — see "Overdue eligibility" below) → `Unpaid/Overdue → Paid` (manual) → `Draft/Unpaid/Overdue → Cancelled` (manual; not allowed once Paid). `Cancelled` is terminal: no transition leads out of it.
+Statuses are `Draft`, `Unpaid`, `PartiallyPaid`, `Overdue`, `Paid` and `Cancelled`.
+
+| Transition | Trigger |
+|---|---|
+| `Draft → Unpaid` | Manual: the business finalizes and sends the invoice. This is the only transition that sets `IssueDate` |
+| `Unpaid → PartiallyPaid` | A payment is recorded that leaves a balance due |
+| `Unpaid/PartiallyPaid → Overdue` | Automatic: the background job, once the due date has fully passed (see "Overdue eligibility" below) |
+| `Unpaid/PartiallyPaid/Overdue → Paid` | A recorded payment brings the balance due to zero, including through "mark paid" |
+| `Draft/Unpaid/Overdue → Cancelled` | Manual; only while the invoice has no non-voided payment; not allowed once `Paid` |
+| `Paid → Overdue`, `Paid → PartiallyPaid`, `Paid → Unpaid` | A payment is voided |
+| `PartiallyPaid → Overdue`, `PartiallyPaid → Unpaid` | A payment is voided (`PartiallyPaid → Overdue` is also the automatic transition above) |
+
+`Cancelled` is terminal: no transition leads out of it. `Overdue` takes priority over `PartiallyPaid`: an `Overdue` invoice that is partly paid stays `Overdue`. Every status change goes through the invoice's single guarded transition method (see `architecture.md`'s "Domain invariants: centralized status transitions").
 
 **Overdue eligibility:** an invoice is flagged `Overdue` only once its due date has fully passed, not on the due date itself. Dates are evaluated in UTC; per-business time zones are not supported.
 
-- When the background job runs, the system shall transition an invoice to `Overdue` only if its status is `Unpaid`, it is not archived (`ArchivedAt` is null), and its `DueDate` is earlier than the start of the current day in UTC (`DueDate < today 00:00 UTC`).
+- When the background job runs, the system shall transition an invoice to `Overdue` only if its status is `Unpaid` or `PartiallyPaid`, it is not archived (`ArchivedAt` is null), and its `DueDate` is earlier than the start of the current day in UTC (`DueDate < today 00:00 UTC`).
 - While the current UTC date is the invoice's due date, the system shall not flag the invoice `Overdue`.
 - The invoice becomes eligible to be flagged from 00:00 UTC on the day after its due date.
+
+### Partial payments
+
+A business records payments it has received against an invoice. The system moves no money. See `architecture.md`'s "Partial payments".
+
+**Ledger**
+
+- The system shall never delete a payment.
+- The system shall keep an invoice's `AmountPaid` equal to the sum of the amounts of its non-voided payments.
+- When the system records or voids a payment, the system shall save the payment, `AmountPaid` and any status change in one transaction, so that either all or none are applied.
+
+**Recording a payment**
+
+A request supplies `amount`, `paidAt`, an `idempotencyKey` (a GUID) and, optionally, `method` (at most 50 characters) and `reference` (at most 200 characters).
+
+- The system shall allow any member of the business (Owner or Staff) to record a payment.
+- When a payment is recorded for an `Unpaid`, `PartiallyPaid` or `Overdue` invoice, the system shall add the payment with the caller as `RecordedByUserId` and increase `AmountPaid` by its amount.
+- If the invoice is `Draft`, `Paid` or `Cancelled`, then the system shall reject the payment with `400`.
+- If the amount is not greater than zero, has more than 2 decimal places, or exceeds the balance due, then the system shall reject the payment with `400`.
+- If `paidAt` is more than one day after the current UTC date, then the system shall reject the payment with `400`. There is no earliest allowed date.
+- If the request has no idempotency key, or the key is not a GUID, then the system shall reject it with `400`.
+- If `method` or `reference` exceeds its length limit, then the system shall reject the payment with `400`.
+- If the invoice is archived, then the system shall reject a new payment with `400`.
+- If a request repeats an idempotency key already used for that invoice with the same amount and `paidAt`, then the system shall record nothing and shall return the current invoice, even if the invoice's status, balance or archived state would now reject a new payment.
+- If a request repeats an idempotency key already used for that invoice with a different amount or `paidAt`, then the system shall record nothing and shall return `409 Conflict`.
+- When a payment leaves a balance due on an `Unpaid` invoice, the system shall set the status to `PartiallyPaid`.
+- When a payment leaves a balance due on a `PartiallyPaid` or `Overdue` invoice, the system shall keep its status.
+- When a payment brings the balance due to zero, the system shall set the status to `Paid`.
+
+**Mark paid**
+
+- When a member marks an `Unpaid`, `PartiallyPaid` or `Overdue` invoice as paid, the system shall record one payment for the whole balance due, dated the current UTC date and attributed to the caller, and shall set the status to `Paid`.
+- When a member marks as paid such an invoice whose balance due is zero, the system shall set the status to `Paid` without recording a payment.
+- If the invoice is archived, then the system shall reject a mark-paid request with `400` and change nothing.
+
+**Voiding a payment**
+
+Voiding is also how a wrongly `Paid` invoice is reverted.
+
+- The system shall allow only the Owner to void a payment, and shall reject a Staff request with `403`.
+- If the invoice or payment does not belong to the caller's business, or the payment does not belong to the invoice, then the system shall return `404`.
+- If the payment is already voided, then the system shall return `400`.
+- If no reason is supplied, or the reason exceeds 500 characters, then the system shall return `400`.
+- If the invoice is archived, then the system shall return `400` and change nothing.
+- When the Owner voids a payment, the system shall record `VoidedAt`, `VoidedByUserId` and `VoidReason` and shall reduce `AmountPaid` by the payment's amount.
+- When a payment is voided on an `Overdue` invoice, the system shall leave its status `Overdue`.
+- When a payment is voided on a `Paid` or `PartiallyPaid` invoice, the system shall set the status to the first of these that applies: `Overdue` if the due date has fully passed (the rule under "Overdue eligibility"); otherwise `PartiallyPaid` if `AmountPaid` is greater than zero; otherwise `Unpaid`.
+- When voiding sets an invoice to `Overdue`, the system shall not queue an overdue event or send an automatic reminder.
+
+**Cancelling**
+
+- If an invoice has a non-voided payment, then the system shall reject a cancel request with `400` and change nothing.
+
+**What the business and client see**
+
+- The system shall return `amountPaid` and `balanceDue` with every invoice, including in list responses.
+- The system shall return the `payments` array, including voided payments, only in single-invoice responses. Each item carries `id`, `amount`, `paidAt`, `method`, `reference`, `createdAt`, `voidedAt` and `voidReason`.
+- While an invoice's `AmountPaid` is greater than zero and less than its `Total`, the UI shall show a "Partially paid" badge, including when the status is `Overdue` (alongside the `Overdue` badge).
+- The invoice list's status filter shall offer `PartiallyPaid`. It matches on status only, so a partly paid `Overdue` invoice appears under `Overdue`.
+- The invoice detail page shall show the amount paid, the balance due and the payment history, including voided payments and their reasons.
+- While an invoice is `Unpaid`, `PartiallyPaid` or `Overdue` and not archived, the detail page shall offer a "Record payment" dialog and the "Mark paid" action.
+- The UI shall offer "Void", requiring a reason, only to the Owner and only while the invoice is not archived.
+- While an invoice is archived, the UI shall hide "Record payment", "Mark paid" and "Void".
+- While an invoice's `amountPaid` is greater than zero, the UI shall hide "Cancel".
+- The dashboard's outstanding total shall be the sum of the balance due over `Unpaid`, `PartiallyPaid` and `Overdue` invoices that are not archived, and its counts by status shall include `PartiallyPaid`.
+- While an invoice's `AmountPaid` is greater than zero, the invoice PDF and the invoice email (Send/Resend) shall show the amount paid and the balance due.
+
+**Existing paid invoices**
+
+- When the system is upgraded, the system shall give each existing `Paid` invoice with a `Total` greater than zero one payment for its `Total`, with `RecordedByUserId` null and a note that it was recorded before payment tracking, and shall set its `AmountPaid` to its `Total`.
 
 ### Concurrent changes to an invoice
 
 Two writers (two users, or a user and the overdue background job) can read the same invoice and then both try to change it. A write based on a stale read must never overwrite a newer change. A read is **stale** when the invoice has changed since the system read it in order to make that write. Invoices use optimistic concurrency based on PostgreSQL's `xmin` system column; no data column is added. See `architecture.md`'s "Optimistic concurrency on `Invoice`".
 
 - If a write to an invoice is based on a stale read, then the system shall not overwrite the newer change.
-- If an update, send, mark-paid, cancel, or archive request loses such a conflict, then the system shall change nothing, including the invoice's line items.
-- If an update, send, mark-paid, cancel, or archive request loses such a conflict, then the system shall return `409 Conflict` with a human-readable `title` that tells the user the invoice was changed and to review it and retry.
+- If an update, send, mark-paid, cancel, archive, record-payment, or void-payment request loses such a conflict, then the system shall change nothing, including the invoice's line items and payments.
+- If an update, send, mark-paid, cancel, archive, record-payment, or void-payment request loses such a conflict, then the system shall return `409 Conflict` with a human-readable `title` that tells the user the invoice was changed and to review it and retry.
 - If a send request loses such a conflict, then the system shall not send the invoice email.
 - While the overdue background job holds an invoice it has claimed, the system shall make other writes to that invoice wait until the job commits, after which a write based on the earlier read loses the conflict.
 - If the overdue background job's save conflicts, then the system shall commit nothing from that batch: no status changes and no outbox rows. Batches already committed remain.
@@ -55,8 +138,8 @@ Two writers (two users, or a user and the overdue background job) can read the s
 
 ### Permissions
 Role is now a property of a `UserBusinessMembership`, not of a person's identity — the same identity can be Owner of one business and Staff of another, each independently.
-- **Owner**: full CRUD on clients/invoices in that business + can create, deactivate, and reactivate other memberships for that business. Exactly one Owner membership exists per business (the person who registered it, or who later used "Add a business" — see "Multi-business membership" below) — a business's Owner membership cannot be duplicated, and **an Owner can never deactivate their own membership in that business**, so a given business can never end up with no one able to manage its users. This invariant is per-business: it does not restrict how many *different* businesses the same identity may be Owner of at once.
-- **Staff**: full CRUD on clients/invoices in that business, no user management. This includes the Users screen itself — the frontend hides the Users nav tab and page from Staff entirely, though `GET /api/users` remains callable by any authenticated user at the API layer (unchanged). Deactivating a Staff membership only affects that person's access to that one business — any other membership they hold elsewhere is untouched.
+- **Owner**: full CRUD on clients/invoices in that business + can record and void payments + can create, deactivate, and reactivate other memberships for that business. Exactly one Owner membership exists per business (the person who registered it, or who later used "Add a business" — see "Multi-business membership" below) — a business's Owner membership cannot be duplicated, and **an Owner can never deactivate their own membership in that business**, so a given business can never end up with no one able to manage its users. This invariant is per-business: it does not restrict how many *different* businesses the same identity may be Owner of at once.
+- **Staff**: full CRUD on clients/invoices in that business and can record payments (including "mark paid"); no voiding of payments and no user management. This includes the Users screen itself — the frontend hides the Users nav tab and page from Staff entirely, though `GET /api/users` remains callable by any authenticated user at the API layer (unchanged). Deactivating a Staff membership only affects that person's access to that one business — any other membership they hold elsewhere is untouched.
 
 ### Multi-user onboarding
 First registration creates the Business + its Owner user. Owner adds Staff users directly from the UI (email + auto-generated temp password, emailed via the `IEmailSender` abstraction) — no separate invite-token flow.
@@ -133,11 +216,13 @@ Businesses can maintain a default payment note — bank account details, a payme
 
 Sending an invoice (`Draft → Unpaid`) emails the client a copy of the invoice — the PDF as an attachment, plus the invoice's details (invoice number, amount, due date) in the email body — using the same `IEmailSender` abstraction as the rest of the system. When the invoice's `PaymentDetails` is set (whether snapshotted from the business default or explicitly overridden — see the Domain model above), the email body also includes a payment-details line alongside the other invoice details, so the client can see how to pay without needing to open the attached PDF; when `PaymentDetails` is null/empty, the line is omitted entirely from both the email body and the PDF. The status transition itself always succeeds on its own merits; email delivery is attempted as a best-effort side effect and never blocks or reverses the transition. The outcome of each attempt (`Sent` or `Failed`) is recorded as its own `Notification` row (`NotificationType = InvoiceSent`) and reported back to the caller separately from the transition result, so the UI can distinguish "sent successfully" from "sent, but email delivery failed."
 
-Because email delivery isn't guaranteed, a business can **resend** the same invoice email at any time after it has first been sent — for an invoice in `Unpaid`, `Overdue`, `Paid`, or `Cancelled` status (any status other than `Draft`), resending is just "send the client another copy of this invoice," independent of payment status. A resend does not transition the invoice's status and does not reactivate the Draft-only edit lock — it only re-delivers the same PDF+details email and records another `Notification` row (fresh `SourceEventId`, same `NotificationType = InvoiceSent`).
+While the invoice's `AmountPaid` is greater than zero, the email body and the PDF also show the amount paid and the balance due (see "Partial payments" above).
+
+Because email delivery isn't guaranteed, a business can **resend** the same invoice email at any time after it has first been sent — for an invoice in `Unpaid`, `PartiallyPaid`, `Overdue`, `Paid`, or `Cancelled` status (any status other than `Draft`), resending is just "send the client another copy of this invoice," independent of payment status. A resend does not transition the invoice's status and does not reactivate the Draft-only edit lock — it only re-delivers the same PDF+details email and records another `Notification` row (fresh `SourceEventId`, same `NotificationType = InvoiceSent`).
 
 **Accepted limitation:** unlike the overdue-reminder path, nothing automatically retries a `Failed` row, or a `Pending` row left behind by a process crash mid-send, on this path. The automatic retry described in "Overdue reminder delivery and retry" below never picks up `InvoiceSent` rows. A human notices (e.g. a `Failed` or stuck `Pending` row in the Notifications list) and resends manually.
 
-**Overdue reminder email content:** the automatic, Kafka-driven overdue reminder (`NotificationType = OverdueReminder`) is structured the same way as the Send/Resend invoice email above — a greeting, the invoice's amount due and due date, and a closing line — with the invoice PDF attached, instead of a single bare status sentence with no attachment. The wording differs because the framing differs (a reminder that payment is late, not "here's a copy of your invoice"), but a client reading either email should recognize them as the same kind of correspondence from the same business. For the same reason, when the invoice's `PaymentDetails` is set, the overdue reminder's body also includes the payment-details line, not just the attached PDF — treating the body text inconsistently with the Send/Resend email (payment details in the PDF but silently missing from the reminder's own text) would undercut the "same kind of correspondence" goal this section already states; when `PaymentDetails` is null/empty, the line is omitted here too, same as Send/Resend. The Kafka event itself stays lightweight (invoice/client summary fields only, no line items). The reminder body is built once, when the event is received, and stored on the `Notification`; the PDF is generated from the database at send time, the same way the Send/Resend handlers do. See `architecture.md`'s overdue-notification pipeline section for the exact sequence and template.
+**Overdue reminder email content:** the automatic, Kafka-driven overdue reminder (`NotificationType = OverdueReminder`) is structured the same way as the Send/Resend invoice email above — a greeting, the invoice's amount due and due date, and a closing line — with the invoice PDF attached, instead of a single bare status sentence with no attachment. The wording differs because the framing differs (a reminder that payment is late, not "here's a copy of your invoice"), but a client reading either email should recognize them as the same kind of correspondence from the same business. For the same reason, when the invoice's `PaymentDetails` is set, the overdue reminder's body also includes the payment-details line, not just the attached PDF — treating the body text inconsistently with the Send/Resend email (payment details in the PDF but silently missing from the reminder's own text) would undercut the "same kind of correspondence" goal this section already states; when `PaymentDetails` is null/empty, the line is omitted here too, same as Send/Resend. The Kafka event itself stays lightweight (invoice/client summary fields only, no line items). The amount due in a reminder is the invoice's balance due. The reminder body is built at each delivery attempt from the invoice's current data, and the `Notification`'s `Message` records what was last sent; while `AmountPaid` is greater than zero, the body also shows the invoice total and the amount paid. The PDF is generated from the database at send time, the same way the Send/Resend handlers do. See `architecture.md`'s overdue-notification pipeline section for the exact sequence and template.
 
 **No reminder for an invoice that is no longer owed:** an invoice can change status (e.g. to `Cancelled` or `Paid`) or be archived after its overdue event is queued and before the consumer processes it. An invoice is **no longer owed** when its status is not `Overdue` or it is archived (`ArchivedAt` is set): an archived invoice is treated as closed, even if its status is still `Overdue`. This rule applies to the automatic overdue reminder only, not to manual Resend.
 
@@ -155,7 +240,7 @@ Receiving an overdue event and delivering its reminder are separate steps. Recei
 
 **Receiving the event**
 
-- When the system receives an overdue event with no existing `Notification` for an invoice that is still owed, the system shall record an `OverdueReminder` `Notification` with status `Pending`, the reminder body built at that moment, and `NextAttemptAt` set to the current time, and shall then commit the Kafka offset. Receiving an event shall not send email.
+- When the system receives an overdue event with no existing `Notification` for an invoice that is still owed, the system shall record an `OverdueReminder` `Notification` with status `Pending`, an initial reminder body built at that moment (replaced at each delivery attempt), and `NextAttemptAt` set to the current time, and shall then commit the Kafka offset. Receiving an event shall not send email.
 - If a `Notification` already exists for the event, in any status, then the system shall change nothing and shall commit the offset. This includes losing a race to record the same event.
 - If an event cannot be parsed, then the system shall log it and commit its offset.
 - If recording the event fails (for example, the database is unavailable), then the system shall not commit the offset and shall process the same event again after a 5-second delay, so that the event is never skipped.
@@ -167,7 +252,7 @@ Receiving an overdue event and delivering its reminder are separate steps. Recei
 - The system shall treat a reminder as due when it is an `OverdueReminder` with status `Pending` or `Failed`, `NextAttemptAt` is not null and not in the future, `LockedUntil` is null or in the past, and `AttemptCount` is less than 5.
 - When the system takes a due reminder, the system shall claim it by setting it to `Pending`, setting a 5-minute lease and incrementing `AttemptCount`, and shall save the claim before sending.
 - While multiple API instances are running, the system shall not allow two of them to claim the same reminder in the same claim.
-- When an attempt is made for an invoice that is still owed, the system shall email the client's current email address with the invoice PDF attached, the subject `Invoice {number} is overdue`, and the stored body.
+- When an attempt is made for an invoice that is still owed, the system shall build the body from the invoice's current balance due, record it in the `Notification`'s `Message`, and email it to the client's current email address with the invoice PDF attached and the subject `Invoice {number} is overdue`.
 - When the email provider accepts the reminder, the system shall set the `Notification` to `Sent`, set `SentAt`, and clear `NextAttemptAt`.
 - If an attempt fails, then the system shall set the `Notification` to `Failed` and schedule the next attempt 1 minute, 5 minutes, 30 minutes or 2 hours later, after the first, second, third or fourth attempt respectively.
 - If the fifth attempt fails, then the system shall leave the `Notification` `Failed` with no further automatic attempts.
@@ -176,16 +261,17 @@ Receiving an overdue event and delivering its reminder are separate steps. Recei
 
 **Preventing duplicate emails**
 
-- The system shall send each attempt with the provider idempotency key `overdue-reminder/{SourceEventId}/{short hash of the recipient address}`, so that attempts to the same address share a key and a corrected client email address does not block the retry.
-- The system shall keep the content of a reminder identical across its attempts where practical.
+- The system shall send each attempt with the provider idempotency key `overdue-reminder/{SourceEventId}/{short hash of the recipient address and balance due}`, so that attempts to the same address for the same balance share a key, and neither a corrected client email address nor a changed balance blocks the retry.
+- While the recipient address and balance due are unchanged, the system shall keep the content of a reminder identical across its attempts where practical.
 - If the provider reports that another request with the same key is still in progress, then the system shall treat the attempt as failed and retry it on the schedule above.
 - If the provider reports that the key was already used with different content, then the system shall set the `Notification` to `Failed` with no further automatic attempts and shall log the reason, so that a possible duplicate is not sent.
 
 **Limits**
 
+- A change to the balance due between attempts produces a new key. If an earlier attempt did reach the provider without its outcome being recorded, the client receives a second reminder showing the new balance.
 - The provider remembers an idempotency key for 24 hours. The retry schedule spans under 3 hours; duplicate protection does not extend to an attempt made more than 24 hours after an earlier one (for example, after a long outage).
 - **Known limit:** `Pending` and `Failed` reminder rows that existed before this behaviour was introduced are left as they are. They have no `NextAttemptAt` and are never retried automatically, and a redelivery of their event changes nothing.
-- This behaviour adds no API or UI change.
+- Delivery and retry add no API or UI change.
 
 ## Running more than one API instance
 
@@ -237,6 +323,7 @@ Several API instances may run against the same database and Kafka broker without
 - Temporary account lockout after repeated failed logins — see "Account lockout"
 - Client CRUD (soft-delete via `ClientStatus.Removed`, not hard delete)
 - Invoice CRUD with line items (archive via `ArchivedAt`, not hard delete), full status workflow above
+- Partial payments: a per-invoice payment ledger, a `PartiallyPaid` status, Owner-only voiding, and balance-due amounts in the dashboard, PDF and emails — see "Partial payments"
 - Optimistic concurrency on invoices, so a write based on a stale read never overwrites a newer change — see "Concurrent changes to an invoice"
 - Kafka-driven overdue pipeline: background job flags overdue invoices → publishes event → consumer records a `Notification` → a background dispatcher sends a structured reminder email (letter format, PDF attached) via Resend, with bounded automatic retry and duplicate protection — see "Overdue reminder delivery and retry"
 - Invoice email delivery on Send (PDF attachment + invoice details in body), with a manual Resend capability for any invoice past `Draft`; delivery outcome (`Sent`/`Failed`) tracked per attempt via `Notification` records and reported separately from the Send/Resend action's own (always-independent) success
@@ -256,7 +343,8 @@ Several API instances may run against the same database and Kafka broker without
 
 ## Out of scope
 
-- Real payment gateway integration (`Paid` is a manual status flip)
+- Real payment gateway integration (payments are recorded by hand)
+- Refunds, credit notes, and overpayments or client credit
 - Recurring invoices / invoice templates
 - Multi-currency, i18n
 - Actual live Kubernetes cluster deployment (manifests only)

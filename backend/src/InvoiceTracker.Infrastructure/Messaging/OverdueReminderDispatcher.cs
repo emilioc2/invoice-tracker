@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using InvoiceTracker.Application.Common.Exceptions;
@@ -164,7 +165,10 @@ public class OverdueReminderDispatcher : BackgroundService
         }
     }
 
-    /// <summary>Returns false if the invoice is no longer owed; throws if the attempt fails.</summary>
+    /// <summary>
+    /// Returns false if nothing was sent because the invoice is no longer owed or this attempt's
+    /// claim has been superseded; throws if the attempt fails.
+    /// </summary>
     private async Task<bool> TrySendAsync(
         IServiceProvider services,
         IApplicationDbContext dbContext,
@@ -175,7 +179,19 @@ public class OverdueReminderDispatcher : BackgroundService
             from i in dbContext.Invoices
             join c in dbContext.Clients on new { i.ClientId, i.BusinessId } equals new { ClientId = c.Id, c.BusinessId }
             where i.Id == claim.InvoiceId
-            select new { i.BusinessId, i.Status, i.ArchivedAt, i.InvoiceNumber, ClientEmail = c.Email })
+            select new
+            {
+                i.BusinessId,
+                i.Status,
+                i.ArchivedAt,
+                i.InvoiceNumber,
+                i.Total,
+                i.AmountPaid,
+                i.DueDate,
+                i.PaymentDetails,
+                ClientName = c.Name,
+                ClientEmail = c.Email
+            })
             .FirstOrDefaultAsync(cancellationToken);
 
         if (invoice is null || invoice.Status != InvoiceStatus.Overdue || invoice.ArchivedAt is not null)
@@ -191,22 +207,39 @@ public class OverdueReminderDispatcher : BackgroundService
 
         var pdf = await pdfService.GenerateAsync(claim.InvoiceId, invoice.BusinessId, cancellationToken);
 
+        // Body and key come from the one read above, so they always agree on the balance.
+        var (subject, body) = InvoiceEmailContentBuilder.BuildOverdueReminder(
+            invoice.InvoiceNumber,
+            invoice.ClientName,
+            invoice.Total,
+            invoice.DueDate,
+            invoice.PaymentDetails,
+            invoice.AmountPaid);
+
+        // Stored before sending, so Message records what was last attempted.
+        if (!await dbContext.TryUpdateReminderMessageAsync(claim.Id, claim.AttemptCount, body, cancellationToken))
+        {
+            return false;
+        }
+
         await emailSender.SendAsync(
             invoice.ClientEmail,
-            InvoiceEmailContentBuilder.OverdueReminderSubject(invoice.InvoiceNumber),
-            claim.Message,
+            subject,
+            body,
             new[] { new EmailAttachment($"{pdf.InvoiceNumber}.pdf", pdf.Content, "application/pdf") },
             cancellationToken,
-            IdempotencyKey(claim.SourceEventId, invoice.ClientEmail));
+            IdempotencyKey(claim.SourceEventId, invoice.ClientEmail, invoice.Total - invoice.AmountPaid));
 
         return true;
     }
 
-    // The recipient is part of the key so that a corrected client email address is a new request
-    // rather than a reuse of the old key with a different payload.
-    private static string IdempotencyKey(Guid sourceEventId, string recipient)
+    // The recipient and balance are part of the key so that a corrected client email address, or a
+    // payment received between attempts, is a new request rather than a reuse of the old key with a
+    // different payload. Stable across processes and restarts.
+    private static string IdempotencyKey(Guid sourceEventId, string recipient, decimal balanceDue)
     {
-        var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(recipient)), 0, 8).ToLowerInvariant();
+        var content = $"{recipient}\n{balanceDue.ToString("F2", CultureInfo.InvariantCulture)}";
+        var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(content)), 0, 8).ToLowerInvariant();
         return $"overdue-reminder/{sourceEventId}/{hash}";
     }
 }

@@ -18,7 +18,7 @@ public class Invoice : ITenantScopedEntity
     public DateTime DueDate { get; set; }
 
     // Private setter: every status change must go through TransitionTo below, which is the one
-    // place the Draft->Unpaid->Overdue->Paid (or Cancelled) legality rules live (see architecture.md's
+    // place the status workflow's legality rules live (see architecture.md's
     // "Domain invariants: centralized status transitions"). Starts at Draft, matching every
     // invoice's actual starting state (CreateInvoiceCommandHandler relies on this default rather
     // than assigning it explicitly, since it can no longer set it from outside the class).
@@ -27,6 +27,12 @@ public class Invoice : ITenantScopedEntity
     public decimal TaxRate { get; set; }
     public decimal TaxAmount { get; set; }
     public decimal Total { get; set; }
+
+    // Stored sum of the non-voided payments, kept in step by the record/void/mark-paid handlers.
+    public decimal AmountPaid { get; set; }
+
+    // Derived, never stored.
+    public decimal BalanceDue => Total - AmountPaid;
     public string? Notes { get; set; }
 
     // Nullable free-text, mirroring Business.PaymentDetails: populated from the business's
@@ -42,26 +48,48 @@ public class Invoice : ITenantScopedEntity
 
     public ICollection<InvoiceLineItem> LineItems { get; set; } = new List<InvoiceLineItem>();
 
+    public ICollection<Payment> Payments { get; set; } = new List<Payment>();
+
+    /// <summary>Whether the status allows money to be recorded. Archiving is checked separately.</summary>
+    public bool CanTakePayment() =>
+        Status is InvoiceStatus.Unpaid or InvoiceStatus.PartiallyPaid or InvoiceStatus.Overdue;
+
+    /// <summary>
+    /// A due date before this instant (00:00 UTC on the current UTC date) has fully passed. The
+    /// overdue scanner and the status chosen after voiding a payment must agree, so both use this.
+    /// .Date preserves Kind = Utc, which Npgsql requires for timestamptz.
+    /// </summary>
+    public static DateTime OverdueCutoff(DateTime utcNow) => utcNow.Date;
+
     /// <summary>
     /// The single place the invoice status workflow's legal transitions are encoded (per
-    /// requirements.md's "Status workflow": Draft -> Unpaid, Unpaid -> Overdue, Unpaid/Overdue ->
-    /// Paid, Draft/Unpaid/Overdue -> Cancelled; Cancelled is terminal). Every caller that changes <see cref="Status"/> — command
-    /// handlers and the overdue scanner background service alike — must call this rather than
-    /// re-implementing the legality check, so the rules can't silently drift out of sync between
-    /// callers. Throws <see cref="InvalidInvoiceStatusTransitionException"/> for any other
-    /// transition, including a no-op "transition" to the current status.
+    /// requirements.md's "Status workflow"; Cancelled is terminal). Every caller that changes
+    /// <see cref="Status"/> must call this. Throws <see cref="InvalidInvoiceStatusTransitionException"/>
+    /// for any other transition, including a no-op "transition" to the current status, and for
+    /// cancelling an invoice with money recorded against it.
+    ///
+    /// This only says which status changes exist, not which operation may make them: Unpaid and
+    /// Overdue are reachable from several statuses, so e.g. sending must check for Draft itself.
     /// </summary>
     public void TransitionTo(InvoiceStatus target)
     {
         var isLegal = (Status, target) switch
         {
             (InvoiceStatus.Draft, InvoiceStatus.Unpaid) => true,
+            (InvoiceStatus.Draft, InvoiceStatus.Cancelled) => true,
+            (InvoiceStatus.Unpaid, InvoiceStatus.PartiallyPaid) => true,
             (InvoiceStatus.Unpaid, InvoiceStatus.Overdue) => true,
             (InvoiceStatus.Unpaid, InvoiceStatus.Paid) => true,
+            (InvoiceStatus.Unpaid, InvoiceStatus.Cancelled) => AmountPaid <= 0,
+            (InvoiceStatus.PartiallyPaid, InvoiceStatus.Unpaid) => true,
+            (InvoiceStatus.PartiallyPaid, InvoiceStatus.Overdue) => true,
+            (InvoiceStatus.PartiallyPaid, InvoiceStatus.Paid) => true,
             (InvoiceStatus.Overdue, InvoiceStatus.Paid) => true,
-            (InvoiceStatus.Draft, InvoiceStatus.Cancelled) => true,
-            (InvoiceStatus.Unpaid, InvoiceStatus.Cancelled) => true,
-            (InvoiceStatus.Overdue, InvoiceStatus.Cancelled) => true,
+            (InvoiceStatus.Overdue, InvoiceStatus.Cancelled) => AmountPaid <= 0,
+            // Reached only by voiding a payment.
+            (InvoiceStatus.Paid, InvoiceStatus.Unpaid) => true,
+            (InvoiceStatus.Paid, InvoiceStatus.PartiallyPaid) => true,
+            (InvoiceStatus.Paid, InvoiceStatus.Overdue) => true,
             _ => false
         };
 

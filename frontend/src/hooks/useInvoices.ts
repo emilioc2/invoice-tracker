@@ -2,7 +2,7 @@ import { useMutation, useQuery, useQueryClient, type QueryClient } from "@tansta
 import * as invoicesApi from "@/api/invoicesApi";
 import type { InvoiceListParams } from "@/api/invoicesApi";
 import { isConflictError } from "@/lib/apiErrors";
-import type { InvoiceInput } from "@/types/invoice";
+import type { InvoiceInput, RecordPaymentInput } from "@/types/invoice";
 
 // architecture.md's "Conflict (409) handling": a write that lost to a concurrent change refetches
 // the invoice (and the lists/dashboard it feeds) so the user reviews its current state. The
@@ -90,6 +90,31 @@ export function useMarkInvoicePaidMutation() {
     onSuccess: (_data, id) => {
       queryClient.invalidateQueries({ queryKey: ["invoices"] });
       queryClient.invalidateQueries({ queryKey: ["invoices", id] });
+      queryClient.invalidateQueries({ queryKey: ["dashboard", "summary"] });
+    },
+  });
+}
+
+export function useRecordPaymentMutation(id: string) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (input: RecordPaymentInput) => invoicesApi.recordPayment(id, input),
+    onError: refetchOnConflict(queryClient),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["invoices"] });
+      queryClient.invalidateQueries({ queryKey: ["dashboard", "summary"] });
+    },
+  });
+}
+
+export function useVoidPaymentMutation(id: string) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ paymentId, reason }: { paymentId: string; reason: string }) =>
+      invoicesApi.voidPayment(id, paymentId, reason),
+    onError: refetchOnConflict(queryClient),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["invoices"] });
       queryClient.invalidateQueries({ queryKey: ["dashboard", "summary"] });
     },
   });

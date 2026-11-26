@@ -297,6 +297,27 @@ public class OverdueInvoiceScannerServiceTests
         await AssertScanResultAsync(scopeFactory, invoiceId, InvoiceStatus.Unpaid, expectedOutboxCount: 0);
     }
 
+    [Fact]
+    public async Task PartiallyPaidInvoicePastDue_FlipsToOverdue_AndWritesOutboxEntry()
+    {
+        var scopeFactory = ScopeFactoryHelper.BuildScopeFactory();
+        Guid invoiceId;
+        using (var scope = scopeFactory.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<IApplicationDbContext>();
+            var (business, client) = SeedBusinessAndClient(db);
+            var invoice = MakeInvoice(business.Id, client.Id, InvoiceStatus.PartiallyPaid, DateTime.UtcNow.AddDays(-3));
+            invoice.AmountPaid = 100m;
+            invoiceId = invoice.Id;
+            db.Invoices.Add(invoice);
+            await db.SaveChangesAsync();
+        }
+
+        await ScanAsync(CreateScanner(scopeFactory));
+
+        await AssertScanResultAsync(scopeFactory, invoiceId, InvoiceStatus.Overdue, expectedOutboxCount: 1);
+    }
+
     [Theory]
     [InlineData(InvoiceStatus.Paid)]
     [InlineData(InvoiceStatus.Cancelled)]

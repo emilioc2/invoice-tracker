@@ -10,7 +10,14 @@ import {
 import { useClientsQuery } from "@/hooks/useClients";
 import type { InvoiceStatus } from "@/types/invoice";
 
-const ALL_STATUSES: InvoiceStatus[] = ["Draft", "Unpaid", "Overdue", "Paid", "Cancelled"];
+const STATUS_OPTIONS: { value: InvoiceStatus; label: string }[] = [
+  { value: "Draft", label: "Draft" },
+  { value: "Unpaid", label: "Unpaid" },
+  { value: "PartiallyPaid", label: "Partially paid" },
+  { value: "Overdue", label: "Overdue" },
+  { value: "Paid", label: "Paid" },
+  { value: "Cancelled", label: "Cancelled" },
+];
 const ALL_VALUE = "all";
 
 // Capped at the backend's ListClientsQueryValidator max (InclusiveBetween(1, 100)) — requesting
@@ -53,9 +60,9 @@ export function InvoiceFilters({ value, onChange }: InvoiceFiltersProps) {
           </SelectTrigger>
           <SelectContent>
             <SelectItem value={ALL_VALUE}>All statuses</SelectItem>
-            {ALL_STATUSES.map((status) => (
-              <SelectItem key={status} value={status}>
-                {status}
+            {STATUS_OPTIONS.map((option) => (
+              <SelectItem key={option.value} value={option.value}>
+                {option.label}
               </SelectItem>
             ))}
           </SelectContent>

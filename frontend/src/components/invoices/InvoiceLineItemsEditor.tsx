@@ -9,6 +9,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { calculateInvoiceTotals } from "@/lib/invoiceTotals";
 import { formatCurrency } from "@/lib/utils";
 import type { InvoiceFormInput } from "@/schemas/invoiceSchema";
 
@@ -20,25 +21,28 @@ interface InvoiceLineItemsEditorProps {
 
 /**
  * Dynamic add/remove line-item rows (`useFieldArray`) with a live, client-side-computed total
- * per row and a running subtotal/tax/total preview below — display-only math that mirrors the
- * server's authoritative calculation (`LineTotal = Quantity * UnitPrice`, `Subtotal` = sum of
- * line totals, `TaxAmount = Subtotal * TaxRate`, `Total = Subtotal + TaxAmount`) so users see
- * what they're about to submit, but the server always has the final say.
+ * per row and a running subtotal/tax/total preview below — display-only math (see
+ * `lib/invoiceTotals.ts`) so users see what they're about to submit, but the server always has
+ * the final say.
  */
 export function InvoiceLineItemsEditor({ control, register, errors }: InvoiceLineItemsEditorProps) {
   const { fields, append, remove } = useFieldArray({ control, name: "lineItems" });
   const lineItems = useWatch({ control, name: "lineItems" });
   const taxRatePercent = useWatch({ control, name: "taxRatePercent" });
 
-  const rowTotals = (lineItems ?? []).map((item) => {
-    const quantity = Number(item?.quantity) || 0;
-    const unitPrice = Number(item?.unitPrice) || 0;
-    return quantity * unitPrice;
-  });
-  const subtotal = rowTotals.reduce((sum, total) => sum + total, 0);
-  const taxRate = (Number(taxRatePercent) || 0) / 100;
-  const taxAmount = subtotal * taxRate;
-  const total = subtotal + taxAmount;
+  const {
+    lineTotals: rowTotals,
+    subtotal,
+    taxAmount,
+    total,
+  } = calculateInvoiceTotals(
+    (lineItems ?? []).map((item) => ({
+      quantity: Number(item?.quantity) || 0,
+      unitPrice: Number(item?.unitPrice) || 0,
+    })),
+    // The same number the form submits as `taxRate`.
+    (Number(taxRatePercent) || 0) / 100,
+  );
 
   const lineItemsError = errors.lineItems;
   const rootLineItemsMessage =

@@ -2,6 +2,7 @@ using FluentAssertions;
 using InvoiceTracker.Application.Common.Exceptions;
 using InvoiceTracker.Application.Common.Interfaces;
 using InvoiceTracker.Application.Common.Models;
+using InvoiceTracker.Application.Invoices.Common;
 using InvoiceTracker.Domain.Entities;
 using InvoiceTracker.Domain.Enums;
 using InvoiceTracker.Infrastructure.Messaging;
@@ -97,8 +98,73 @@ public class OverdueReminderDispatcherTests
 
     private int SendCount => _emailSender.ReceivedCalls().Count();
 
+    private static string ExpectedBody(Invoice invoice, Client client) => InvoiceEmailContentBuilder.BuildOverdueReminder(
+        invoice.InvoiceNumber, client.Name, invoice.Total, invoice.DueDate, invoice.PaymentDetails, invoice.AmountPaid).Body;
+
     [Fact]
-    public async Task Success_SendsStoredBodyAndPdfToClientsCurrentEmail_ThenRecordsSent()
+    public async Task ClaimSupersededBeforeTheBodyIsStored_SendsNothing_AndWritesNothing()
+    {
+        var (_, _, row) = await SeedAsync();
+        // Another instance claims the row again while this attempt is rendering the PDF.
+        _pdfService
+            .GenerateAsync(Arg.Any<Guid>(), Arg.Any<Guid>(), Arg.Any<CancellationToken>())
+            .Returns(async _ =>
+            {
+                using var scope = _scopeFactory.CreateScope();
+                var db = scope.ServiceProvider.GetRequiredService<TestApplicationDbContext>();
+                var current = await db.Notifications.SingleAsync(n => n.Id == row.Id);
+                current.AttemptCount++;
+                current.NextAttemptAt = Start.AddHours(1);
+                await db.SaveChangesAsync();
+                return new InvoicePdfGenerationResult(new byte[] { 1 }, "INV-0042");
+            });
+
+        await DispatchAsync();
+
+        SendCount.Should().Be(0);
+        var saved = await ReloadAsync(row.Id);
+        saved.Status.Should().Be(NotificationStatus.Pending);
+        saved.Message.Should().Be(StoredBody);
+        saved.NextAttemptAt.Should().Be(Start.AddHours(1));
+    }
+
+    [Fact]
+    public async Task BalanceChangedBetweenAttempts_GivesANewKeyAndANewBody()
+    {
+        var (invoice, _, row) = await SeedAsync();
+        var sends = new List<(string Body, string? Key)>();
+        _emailSender
+            .SendAsync(default!, default!, default!, default!, default, default)
+            .ReturnsForAnyArgs(call =>
+            {
+                sends.Add((call.ArgAt<string>(2), call.ArgAt<string?>(5)));
+                return Task.FromException(new InvalidOperationException("down"));
+            });
+
+        await DispatchAsync();
+        _clock.UtcNow = _clock.UtcNow.AddMinutes(1);
+        await DispatchAsync();
+
+        using (var scope = _scopeFactory.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<TestApplicationDbContext>();
+            (await db.Invoices.SingleAsync(i => i.Id == invoice.Id)).AmountPaid = 400m;
+            await db.SaveChangesAsync();
+        }
+
+        _clock.UtcNow = _clock.UtcNow.AddMinutes(5);
+        await DispatchAsync();
+
+        sends[1].Should().Be(sends[0]);
+        sends[0].Body.Should().Contain($"Amount due: {CurrencyFormatter.Format(1000m)}");
+        sends[2].Key.Should().NotBe(sends[0].Key).And.StartWith($"overdue-reminder/{row.SourceEventId}/");
+        sends[2].Body.Should().Contain($"Balance due: {CurrencyFormatter.Format(600m)}")
+            .And.Contain($"Amount paid: {CurrencyFormatter.Format(400m)}");
+        (await ReloadAsync(row.Id)).Message.Should().Be(sends[2].Body);
+    }
+
+    [Fact]
+    public async Task Success_SendsRebuiltBodyAndPdfToClientsCurrentEmail_StoresIt_ThenRecordsSent()
     {
         var (invoice, client, row) = await SeedAsync();
 
@@ -118,7 +184,7 @@ public class OverdueReminderDispatcherTests
 
         await _pdfService.Received(1).GenerateAsync(invoice.Id, invoice.BusinessId, Arg.Any<CancellationToken>());
         await _emailSender.Received(1).SendAsync(
-            client.Email, "Invoice INV-0042 is overdue", StoredBody,
+            client.Email, "Invoice INV-0042 is overdue", ExpectedBody(invoice, client),
             Arg.Any<IReadOnlyList<EmailAttachment>>(), Arg.Any<CancellationToken>(), Arg.Any<string?>());
         attachments.Should().ContainSingle();
         attachments![0].FileName.Should().Be("INV-0042.pdf");
@@ -128,6 +194,7 @@ public class OverdueReminderDispatcherTests
 
         var saved = await ReloadAsync(row.Id);
         saved.Status.Should().Be(NotificationStatus.Sent);
+        saved.Message.Should().Be(ExpectedBody(invoice, client));
         saved.SentAt.Should().Be(Start);
         saved.AttemptCount.Should().Be(1);
         saved.NextAttemptAt.Should().BeNull();
@@ -137,7 +204,7 @@ public class OverdueReminderDispatcherTests
     [Fact]
     public async Task IdempotencyKey_IsStableAcrossAttempts_AndChangesWithTheRecipient()
     {
-        var (_, client, row) = await SeedAsync();
+        var (invoice, client, row) = await SeedAsync();
         var keys = new List<string?>();
         _emailSender
             .SendAsync(default!, default!, default!, default!, default, default)
@@ -165,7 +232,7 @@ public class OverdueReminderDispatcherTests
         keys[1].Should().Be(keys[0]);
         keys[2].Should().NotBe(keys[0]).And.StartWith($"overdue-reminder/{row.SourceEventId}/");
         await _emailSender.Received(1).SendAsync(
-            "corrected@wayne.example", Arg.Any<string>(), StoredBody,
+            "corrected@wayne.example", Arg.Any<string>(), ExpectedBody(invoice, client),
             Arg.Any<IReadOnlyList<EmailAttachment>>(), Arg.Any<CancellationToken>(), keys[2]);
     }
 

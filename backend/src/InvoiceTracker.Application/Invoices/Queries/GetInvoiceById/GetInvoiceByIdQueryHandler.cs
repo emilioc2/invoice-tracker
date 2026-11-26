@@ -6,7 +6,7 @@ using Microsoft.EntityFrameworkCore;
 
 namespace InvoiceTracker.Application.Invoices.Queries.GetInvoiceById;
 
-/// <summary>Returns an invoice (incl. line items) regardless of ArchivedAt — same rule as clients.</summary>
+/// <summary>Returns an invoice (incl. line items and payments) regardless of ArchivedAt — same rule as clients.</summary>
 public class GetInvoiceByIdQueryHandler : IRequestHandler<GetInvoiceByIdQuery, InvoiceDto>
 {
     private readonly IApplicationDbContext _dbContext;
@@ -23,7 +23,7 @@ public class GetInvoiceByIdQueryHandler : IRequestHandler<GetInvoiceByIdQuery, I
         var businessId = _currentUserService.BusinessId!.Value;
 
         var invoice = await _dbContext.Invoices
-            .Include(i => i.LineItems)
+            .WithDetails()
             .AsNoTracking()
             .GetForBusinessOrThrowAsync(request.Id, businessId, "Invoice not found.", cancellationToken);
 

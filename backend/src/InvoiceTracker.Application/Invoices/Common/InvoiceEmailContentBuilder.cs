@@ -24,7 +24,7 @@ public static class InvoiceEmailContentBuilder
         var body =
             $"Dear {client.Name},\n\n" +
             $"Please find attached a copy of invoice {invoice.InvoiceNumber}.\n\n" +
-            $"Amount due: {CurrencyFormatter.Format(invoice.Total)}\n" +
+            AmountLines(invoice.Total, invoice.AmountPaid) +
             $"Due date: {invoice.DueDate:yyyy-MM-dd}\n" +
             PaymentDetailsLine(invoice.PaymentDetails) +
             "\nThank you for your business.";
@@ -34,25 +34,24 @@ public static class InvoiceEmailContentBuilder
 
     /// <summary>
     /// Builds the subject/body for the automatic, Kafka-driven overdue reminder.
-    /// <c>OverdueNotificationConsumer</c> builds the body when it ingests the event and stores it in
-    /// <c>Notification.Message</c>; <c>OverdueReminderDispatcher</c> sends that stored body, with the
-    /// invoice PDF attached. Deliberately structured the same way as <see cref="Build"/> above —
+    /// <c>OverdueNotificationConsumer</c> builds an initial body when it ingests the event;
+    /// <c>OverdueReminderDispatcher</c> rebuilds it from current data at each attempt, stores it in
+    /// <c>Notification.Message</c> and sends it with the invoice PDF attached. Deliberately structured the same way as <see cref="Build"/> above —
     /// greeting, amount due, due date, closing — but worded for "payment is late", per
     /// requirements.md's "Overdue reminder email content" section.
     ///
-    /// Takes primitive fields because the consumer already has them on the lightweight
-    /// <c>InvoiceOverdueEvent</c>. <paramref name="paymentDetails"/> is the one exception: it isn't
-    /// on the event, so the consumer fetches it from the invoice.
+    /// Takes primitive fields rather than entities because neither caller loads them.
     /// </summary>
     public static (string Subject, string Body) BuildOverdueReminder(
-        string invoiceNumber, string clientName, decimal totalAmount, DateTime dueDate, string? paymentDetails = null)
+        string invoiceNumber, string clientName, decimal totalAmount, DateTime dueDate, string? paymentDetails = null,
+        decimal amountPaid = 0m)
     {
         var subject = OverdueReminderSubject(invoiceNumber);
 
         var body =
             $"Dear {clientName},\n\n" +
             $"This is a reminder that invoice {invoiceNumber} is now overdue.\n\n" +
-            $"Amount due: {CurrencyFormatter.Format(totalAmount)}\n" +
+            AmountLines(totalAmount, amountPaid) +
             $"Due date: {dueDate:yyyy-MM-dd}\n" +
             PaymentDetailsLine(paymentDetails) +
             "\nPlease arrange payment as soon as possible. A copy of the invoice is attached for your reference.\n\n" +
@@ -62,10 +61,19 @@ public static class InvoiceEmailContentBuilder
     }
 
     /// <summary>
-    /// Separate from <see cref="BuildOverdueReminder"/> because the body is stored when the event
-    /// is ingested, while the subject is derived at send time.
+    /// Exposed on its own because only the body is stored; the subject is derived at send time.
     /// </summary>
     public static string OverdueReminderSubject(string invoiceNumber) => $"Invoice {invoiceNumber} is overdue";
+
+    /// <summary>
+    /// "Amount due" while nothing is paid; otherwise the total, what is paid and what is left.
+    /// </summary>
+    private static string AmountLines(decimal total, decimal amountPaid) =>
+        amountPaid > 0
+            ? $"Total: {CurrencyFormatter.Format(total)}\n" +
+              $"Amount paid: {CurrencyFormatter.Format(amountPaid)}\n" +
+              $"Balance due: {CurrencyFormatter.Format(total - amountPaid)}\n"
+            : $"Amount due: {CurrencyFormatter.Format(total)}\n";
 
     /// <summary>
     /// Shared helper for both templates above: a single "Payment details: ..." line, placed with

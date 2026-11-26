@@ -131,7 +131,13 @@ export function InvoicesListPage() {
     {
       key: "status",
       header: "Status",
-      cell: (invoice) => <InvoiceStatusBadge status={invoice.status} />,
+      cell: (invoice) => (
+        <InvoiceStatusBadge
+          status={invoice.status}
+          amountPaid={invoice.amountPaid}
+          total={invoice.total}
+        />
+      ),
     },
     {
       key: "dueDate",
@@ -163,7 +169,11 @@ export function InvoicesListPage() {
         value: (invoice) => (
           <span className="flex items-center gap-2">
             {invoice.invoiceNumber}
-            <InvoiceStatusBadge status={invoice.status} />
+            <InvoiceStatusBadge
+              status={invoice.status}
+              amountPaid={invoice.amountPaid}
+              total={invoice.total}
+            />
           </span>
         ),
       },

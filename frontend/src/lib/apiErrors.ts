@@ -45,7 +45,8 @@ export function isConflictError(error: unknown): boolean {
  */
 export function applyApiErrorToForm<TFieldValues extends FieldValues>(
   error: unknown,
-  form: UseFormReturn<TFieldValues>,
+  // Only `setError` is needed, so forms whose schema transforms its values fit too.
+  form: Pick<UseFormReturn<TFieldValues>, "setError">,
   fieldMap: Record<string, Path<TFieldValues>>,
 ): string | null {
   if (!(error instanceof ApiError)) {

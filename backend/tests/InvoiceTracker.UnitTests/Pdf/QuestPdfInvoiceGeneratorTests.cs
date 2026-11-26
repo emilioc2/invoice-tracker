@@ -111,4 +111,29 @@ public class QuestPdfInvoiceGeneratorTests
 
         bytesOther.Should().Equal(bytesNull);
     }
+
+    [Theory]
+    [InlineData(InvoiceStatus.Draft, "Draft")]
+    [InlineData(InvoiceStatus.Unpaid, "Unpaid")]
+    [InlineData(InvoiceStatus.PartiallyPaid, "Partially paid")]
+    [InlineData(InvoiceStatus.Overdue, "Overdue")]
+    [InlineData(InvoiceStatus.Paid, "Paid")]
+    [InlineData(InvoiceStatus.Cancelled, "Cancelled")]
+    public void StatusLabel_IsReadable(InvoiceStatus status, string expected) =>
+        QuestPdfInvoiceGenerator.StatusLabel(status).Should().Be(expected);
+
+    [Fact]
+    public async Task GenerateInvoicePdfAsync_ShowsAmountPaidAndBalanceDue_OnlyWhileSomethingIsPaid()
+    {
+        var business = InvoiceSeeding.MakeBusiness();
+        var client = InvoiceSeeding.MakeClient(business.Id);
+        var invoice = MakeInvoiceWithLineItem(business.Id, client.Id, null);
+        var generator = new QuestPdfInvoiceGenerator();
+
+        var unpaid = await generator.GenerateInvoicePdfAsync(invoice, client, business, CancellationToken.None);
+        invoice.AmountPaid = 250m;
+        var partPaid = await generator.GenerateInvoicePdfAsync(invoice, client, business, CancellationToken.None);
+
+        partPaid.Length.Should().BeGreaterThan(unpaid.Length);
+    }
 }

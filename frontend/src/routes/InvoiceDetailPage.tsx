@@ -4,21 +4,27 @@ import { ApiError } from "@/api/client";
 import * as invoicesApi from "@/api/invoicesApi";
 import { ClientName } from "@/components/invoices/ClientName";
 import { InvoiceStatusBadge } from "@/components/invoices/InvoiceStatusBadge";
+import { PaymentHistory } from "@/components/invoices/PaymentHistory";
+import { RecordPaymentDialog } from "@/components/invoices/RecordPaymentDialog";
+import { VoidPaymentDialog } from "@/components/invoices/VoidPaymentDialog";
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { useAuth } from "@/hooks/useAuth";
 import {
   useArchiveInvoiceMutation,
   useCancelInvoiceMutation,
   useInvoiceQuery,
   useMarkInvoicePaidMutation,
+  useRecordPaymentMutation,
   useResendInvoiceEmailMutation,
   useSendInvoiceMutation,
+  useVoidPaymentMutation,
 } from "@/hooks/useInvoices";
 import { extractErrorTitle, isConflictError } from "@/lib/apiErrors";
 import { formatCurrency } from "@/lib/utils";
-import type { EmailDeliveryResult } from "@/types/invoice";
+import type { EmailDeliveryResult, Payment, RecordPaymentInput } from "@/types/invoice";
 
 type PendingAction = "send" | "resendEmail" | "markPaid" | "cancel" | "archive" | null;
 
@@ -39,7 +45,8 @@ const ACTION_CONFIG: Record<
   },
   markPaid: {
     title: "Mark invoice as paid?",
-    description: "This marks the invoice as Paid.",
+    description:
+      "This records a payment for any balance due, dated today, and marks the invoice as Paid.",
     confirmLabel: "Mark paid",
   },
   cancel: {
@@ -76,6 +83,9 @@ export function InvoiceDetailPage() {
   const [actionError, setActionError] = useState<string | null>(null);
   const [emailInfoMessage, setEmailInfoMessage] = useState<string | null>(null);
   const [isDownloading, setIsDownloading] = useState(false);
+  const [isRecordingPayment, setIsRecordingPayment] = useState(false);
+  const [voidTarget, setVoidTarget] = useState<Payment | null>(null);
+  const { user } = useAuth();
 
   const { data: invoice, isLoading, error } = useInvoiceQuery(invoiceId);
   const sendMutation = useSendInvoiceMutation();
@@ -83,6 +93,8 @@ export function InvoiceDetailPage() {
   const markPaidMutation = useMarkInvoicePaidMutation();
   const cancelMutation = useCancelInvoiceMutation();
   const archiveMutation = useArchiveInvoiceMutation();
+  const recordPaymentMutation = useRecordPaymentMutation(invoiceId ?? "");
+  const voidPaymentMutation = useVoidPaymentMutation(invoiceId ?? "");
 
   if (isLoading) {
     return <p className="text-sm text-muted-foreground">Loading…</p>;
@@ -109,6 +121,15 @@ export function InvoiceDetailPage() {
   }
 
   const isArchived = !!invoice.archivedAt;
+  const canTakePayment =
+    !isArchived &&
+    (invoice.status === "Unpaid" ||
+      invoice.status === "PartiallyPaid" ||
+      invoice.status === "Overdue");
+  const canCancel =
+    invoice.amountPaid === 0 &&
+    (invoice.status === "Draft" || invoice.status === "Unpaid" || invoice.status === "Overdue");
+  const canVoidPayments = !isArchived && user?.role === "Owner";
   const isConfirming =
     sendMutation.isPending ||
     resendEmailMutation.isPending ||
@@ -147,6 +168,35 @@ export function InvoiceDetailPage() {
     setPendingAction(action);
   };
 
+  const clearMessages = () => {
+    setActionError(null);
+    setEmailInfoMessage(null);
+  };
+
+  // Payment dialogs show their own errors, except a 409: like the other actions, close the dialog
+  // so the user reviews the refetched invoice next to the server's message.
+  const runPaymentSubmit = async (submit: () => Promise<unknown>, close: () => void) => {
+    try {
+      await submit();
+    } catch (submitError) {
+      if (!isConflictError(submitError)) throw submitError;
+      setActionError(extractErrorTitle(submitError));
+    }
+    close();
+  };
+
+  const handleRecordPayment = (input: RecordPaymentInput) =>
+    runPaymentSubmit(
+      () => recordPaymentMutation.mutateAsync(input),
+      () => setIsRecordingPayment(false),
+    );
+
+  const handleVoidPayment = (paymentId: string, reason: string) =>
+    runPaymentSubmit(
+      () => voidPaymentMutation.mutateAsync({ paymentId, reason }),
+      () => setVoidTarget(null),
+    );
+
   const handleDownloadPdf = async () => {
     setActionError(null);
     setIsDownloading(true);
@@ -164,10 +214,14 @@ export function InvoiceDetailPage() {
       <div className="flex items-center justify-between">
         <div className="flex items-center gap-3">
           <h1 className="font-display text-2xl font-semibold">{invoice.invoiceNumber}</h1>
-          <InvoiceStatusBadge status={invoice.status} />
+          <InvoiceStatusBadge
+            status={invoice.status}
+            amountPaid={invoice.amountPaid}
+            total={invoice.total}
+          />
           {isArchived && <Badge variant="secondary">Archived</Badge>}
         </div>
-        <div className="flex gap-2">
+        <div className="flex flex-wrap justify-end gap-2">
           {invoice.status === "Draft" && (
             <Button variant="outline" onClick={() => navigate(`/invoices/${invoice.id}/edit`)}>
               Edit
@@ -176,12 +230,22 @@ export function InvoiceDetailPage() {
           {invoice.status === "Draft" && (
             <Button onClick={() => openAction("send")}>Send</Button>
           )}
-          {(invoice.status === "Unpaid" || invoice.status === "Overdue") && (
-            <Button onClick={() => openAction("markPaid")}>Mark paid</Button>
+          {canTakePayment && (
+            <>
+              <Button
+                onClick={() => {
+                  clearMessages();
+                  setIsRecordingPayment(true);
+                }}
+              >
+                Record payment
+              </Button>
+              <Button variant="outline" onClick={() => openAction("markPaid")}>
+                Mark paid
+              </Button>
+            </>
           )}
-          {(invoice.status === "Draft" ||
-            invoice.status === "Unpaid" ||
-            invoice.status === "Overdue") && (
+          {canCancel && (
             <Button variant="destructive" onClick={() => openAction("cancel")}>
               Cancel invoice
             </Button>
@@ -285,8 +349,28 @@ export function InvoiceDetailPage() {
             <span>Total</span>
             <span>{formatCurrency(invoice.total)}</span>
           </div>
+          <div className="flex w-48 justify-between">
+            <span className="text-muted-foreground">Amount paid</span>
+            <span>{formatCurrency(invoice.amountPaid)}</span>
+          </div>
+          <div className="flex w-48 justify-between font-medium">
+            <span>Balance due</span>
+            <span>{formatCurrency(invoice.balanceDue)}</span>
+          </div>
         </div>
       </div>
+
+      <PaymentHistory
+        payments={invoice.payments ?? []}
+        onVoid={
+          canVoidPayments
+            ? (payment) => {
+                clearMessages();
+                setVoidTarget(payment);
+              }
+            : undefined
+        }
+      />
 
       {invoice.notes && (
         <div className="space-y-1">
@@ -315,6 +399,23 @@ export function InvoiceDetailPage() {
         isConfirming={isConfirming}
         onConfirm={runAction}
       />
+
+      {/* Mounted only while open, so each opening starts a fresh form and idempotency key. */}
+      {isRecordingPayment && (
+        <RecordPaymentDialog
+          balanceDue={invoice.balanceDue}
+          onSubmit={handleRecordPayment}
+          onClose={() => setIsRecordingPayment(false)}
+        />
+      )}
+
+      {voidTarget && (
+        <VoidPaymentDialog
+          payment={voidTarget}
+          onSubmit={(reason) => handleVoidPayment(voidTarget.id, reason)}
+          onClose={() => setVoidTarget(null)}
+        />
+      )}
     </div>
   );
 }

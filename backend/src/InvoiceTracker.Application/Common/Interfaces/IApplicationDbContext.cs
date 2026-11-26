@@ -31,6 +31,8 @@ public interface IApplicationDbContext
 
     DbSet<InvoiceLineItem> InvoiceLineItems { get; }
 
+    DbSet<Payment> Payments { get; }
+
     DbSet<BusinessInvoiceCounter> BusinessInvoiceCounters { get; }
 
     DbSet<Notification> Notifications { get; }
@@ -53,7 +55,7 @@ public interface IApplicationDbContext
     Task<int> GetNextInvoiceNumberAsync(Guid businessId, CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// Locks and returns up to <paramref name="batchSize"/> unarchived Unpaid invoices, across all
+    /// Locks and returns up to <paramref name="batchSize"/> unarchived Unpaid or PartiallyPaid invoices, across all
     /// businesses, due before <paramref name="dueBefore"/>. Rows locked by another transaction are
     /// skipped rather than waited on. Must be called inside a transaction, which holds the locks.
     /// The results are tracked and carry their concurrency token.
@@ -79,6 +81,17 @@ public interface IApplicationDbContext
     /// </summary>
     Task<Notification?> ClaimNextDueReminderAsync(
         DateTime now, DateTime leaseUntil, int maxAttempts, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Stores the body a claimed attempt is about to send, but only if the row is not Sent and its
+    /// attempt count still equals <paramref name="claimedAttemptCount"/>. Returns false, changing
+    /// nothing, otherwise.
+    /// </summary>
+    Task<bool> TryUpdateReminderMessageAsync(
+        Guid notificationId,
+        int claimedAttemptCount,
+        string message,
+        CancellationToken cancellationToken = default);
 
     /// <summary>
     /// Records a claimed attempt's outcome and releases the lease, but only if the row is not Sent

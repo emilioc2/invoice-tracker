@@ -4,6 +4,7 @@ public enum InvoiceStatus
 {
     Draft,
     Unpaid,
+    PartiallyPaid,
     Overdue,
     Paid,
     Cancelled

@@ -6,8 +6,8 @@ namespace InvoiceTracker.Application.Dashboard.Queries.GetDashboardSummary;
 /// reporting/analytics beyond the basic dashboard summary" out).
 ///
 /// <list type="bullet">
-/// <item><see cref="OutstandingTotal"/> is the sum of <c>Total</c> across invoices still owed —
-/// <c>Unpaid</c> + <c>Overdue</c> only. <c>Draft</c> is excluded because nothing's been sent to
+/// <item><see cref="OutstandingTotal"/> is the sum of the balance due across invoices still owed —
+/// <c>Unpaid</c>, <c>PartiallyPaid</c> and <c>Overdue</c> only. <c>Draft</c> is excluded because nothing's been sent to
 /// the client yet (not really "owed"); <c>Paid</c>/<c>Cancelled</c> are excluded because they're
 /// resolved.</item>
 /// <item><see cref="OverdueCount"/> is just the <c>Overdue</c> bucket of <see cref="CountsByStatus"/>,

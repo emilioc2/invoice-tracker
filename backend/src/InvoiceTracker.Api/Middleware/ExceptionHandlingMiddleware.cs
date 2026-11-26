@@ -3,6 +3,7 @@ using System.Text.Json;
 using InvoiceTracker.Application.Common.Exceptions;
 using InvoiceTracker.Domain.Entities;
 using Microsoft.EntityFrameworkCore;
+using Npgsql;
 
 namespace InvoiceTracker.Api.Middleware;
 
@@ -12,6 +13,8 @@ namespace InvoiceTracker.Api.Middleware;
 /// </summary>
 public class ExceptionHandlingMiddleware
 {
+    private const string InvoiceChangedTitle = "This invoice was changed by someone else. Review it and try again.";
+
     private readonly RequestDelegate _next;
     private readonly ILogger<ExceptionHandlingMiddleware> _logger;
 
@@ -71,9 +74,23 @@ public class ExceptionHandlingMiddleware
             // already deleted the rows this one tried to replace. Limited to invoice entries so the
             // message is never shown for some other entity.
             case DbUpdateConcurrencyException concurrencyException
-                when concurrencyException.Entries.Any(e => e.Entity is Invoice or InvoiceLineItem):
+                when concurrencyException.Entries.Any(e => e.Entity is Invoice or InvoiceLineItem or Payment):
                 context.Response.StatusCode = (int)HttpStatusCode.Conflict;
-                payload = new { title = "This invoice was changed by someone else. Review it and try again." };
+                payload = new { title = InvoiceChangedTitle };
+                break;
+
+            // The same lost race, seen as a duplicate idempotency key: another request with this
+            // key was saved first. Repeating the request returns the current invoice.
+            case DbUpdateException
+            {
+                InnerException: PostgresException
+                {
+                    SqlState: PostgresErrorCodes.UniqueViolation,
+                    ConstraintName: "IX_Payments_InvoiceId_IdempotencyKey"
+                }
+            }:
+                context.Response.StatusCode = (int)HttpStatusCode.Conflict;
+                payload = new { title = InvoiceChangedTitle };
                 break;
 
             case BadRequestException badRequestException:

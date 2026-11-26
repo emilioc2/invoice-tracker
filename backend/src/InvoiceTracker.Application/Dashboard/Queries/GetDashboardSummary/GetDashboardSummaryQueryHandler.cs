@@ -7,13 +7,16 @@ namespace InvoiceTracker.Application.Dashboard.Queries.GetDashboardSummary;
 
 /// <summary>
 /// Single grouped query against Invoices — one round trip gets both the per-status counts and the
-/// per-status sum of Total, rather than running a separate query per status. See
+/// per-status sum of balance due, rather than running a separate query per status. See
 /// <see cref="DashboardSummaryDto"/> for the "outstanding" status set and archived-invoice
 /// exclusion reasoning.
 /// </summary>
 public class GetDashboardSummaryQueryHandler : IRequestHandler<GetDashboardSummaryQuery, DashboardSummaryDto>
 {
-    private static readonly InvoiceStatus[] OutstandingStatuses = { InvoiceStatus.Unpaid, InvoiceStatus.Overdue };
+    private static readonly InvoiceStatus[] OutstandingStatuses = 
+    {
+        InvoiceStatus.Unpaid, InvoiceStatus.PartiallyPaid, InvoiceStatus.Overdue
+    };
 
     private readonly IApplicationDbContext _dbContext;
     private readonly ICurrentUserService _currentUserService;
@@ -36,11 +39,11 @@ public class GetDashboardSummaryQueryHandler : IRequestHandler<GetDashboardSumma
             {
                 Status = g.Key,
                 Count = g.Count(),
-                TotalSum = g.Sum(i => i.Total)
+                BalanceSum = g.Sum(i => i.Total - i.AmountPaid)
             })
             .ToListAsync(cancellationToken);
 
-        // Zero-fill every InvoiceStatus value so the frontend always gets all 5 buckets, even
+        // Zero-fill every InvoiceStatus value so the frontend always gets every bucket, even
         // ones with no invoices for this business yet.
         var countsByStatus = Enum.GetValues<InvoiceStatus>()
             .Select(status =>
@@ -54,7 +57,7 @@ public class GetDashboardSummaryQueryHandler : IRequestHandler<GetDashboardSumma
 
         var outstandingTotal = grouped
             .Where(g => OutstandingStatuses.Contains(g.Status))
-            .Sum(g => g.TotalSum);
+            .Sum(g => g.BalanceSum);
 
         return new DashboardSummaryDto(outstandingTotal, overdueCount, countsByStatus);
     }

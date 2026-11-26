@@ -378,7 +378,7 @@ public class MultiInstanceClaimingTests : IntegrationTestBase, IAsyncLifetime
             .ToListAsync();
 
         definition.Single().Should().Contain("(\"DueDate\")").And.Contain("WHERE")
-            .And.Contain("Unpaid").And.Contain("\"ArchivedAt\" IS NULL");
+            .And.Contain("Unpaid").And.Contain("PartiallyPaid").And.Contain("\"ArchivedAt\" IS NULL");
     }
 
     [Fact]

@@ -13,6 +13,10 @@ const STATUS_CONFIG: Record<InvoiceStatus, { label: string; className: string }>
     label: "Unpaid",
     className: "border-transparent bg-blue-100 text-blue-800 dark:bg-blue-500/20 dark:text-blue-300",
   },
+  PartiallyPaid: {
+    label: "Partially paid",
+    className: "border-transparent bg-teal-100 text-teal-800 dark:bg-teal-500/20 dark:text-teal-300",
+  },
   Overdue: {
     label: "Overdue",
     className: "border-transparent bg-amber-100 text-amber-800 dark:bg-amber-500/20 dark:text-amber-300",
@@ -24,7 +28,7 @@ const STATUS_CONFIG: Record<InvoiceStatus, { label: string; className: string }>
   Cancelled: { label: "Cancelled", className: "" }, // outline variant alone reads fine for Cancelled
 };
 
-export function InvoiceStatusBadge({ status }: { status: InvoiceStatus }) {
+function StatusBadge({ status }: { status: InvoiceStatus }) {
   const config = STATUS_CONFIG[status];
   const variant = status === "Draft" ? "secondary" : status === "Cancelled" ? "outline" : "default";
 
@@ -32,5 +36,23 @@ export function InvoiceStatusBadge({ status }: { status: InvoiceStatus }) {
     <Badge variant={variant} className={cn(config.className)}>
       {config.label}
     </Badge>
+  );
+}
+
+interface InvoiceStatusBadgeProps {
+  status: InvoiceStatus;
+  /** Pass both amounts to also flag a partly paid invoice (e.g. an `Overdue` one). */
+  amountPaid?: number;
+  total?: number;
+}
+
+export function InvoiceStatusBadge({ status, amountPaid = 0, total = 0 }: InvoiceStatusBadgeProps) {
+  const showPartlyPaid = status !== "PartiallyPaid" && amountPaid > 0 && amountPaid < total;
+
+  return (
+    <span className="inline-flex flex-wrap items-center gap-1">
+      <StatusBadge status={status} />
+      {showPartlyPaid && <StatusBadge status="PartiallyPaid" />}
+    </span>
   );
 }

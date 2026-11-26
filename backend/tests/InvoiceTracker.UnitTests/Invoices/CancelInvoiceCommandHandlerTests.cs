@@ -105,4 +105,36 @@ public class CancelInvoiceCommandHandlerTests
 
         await act.Should().ThrowAsync<NotFoundException>();
     }
+
+    [Theory]
+    [InlineData(InvoiceStatus.PartiallyPaid)]
+    [InlineData(InvoiceStatus.Overdue)]
+    public async Task WithANonVoidedPayment_IsRejected(InvoiceStatus status)
+    {
+        using var s = await PaymentScenario.CreateAsync(status, paid: 100m);
+
+        var act = () => new CancelInvoiceCommandHandler(s.Db, s.User)
+            .Handle(new CancelInvoiceCommand(s.Invoice.Id), CancellationToken.None);
+
+        await act.Should().ThrowAsync<BadRequestException>().WithMessage("*payment*");
+        s.Invoice.Status.Should().Be(status);
+    }
+
+    [Theory]
+    [InlineData(InvoiceStatus.Unpaid)]
+    [InlineData(InvoiceStatus.Overdue)]
+    public async Task OnceEveryPaymentIsVoided_IsAllowed_AndReturnsTheLedger(InvoiceStatus status)
+    {
+        using var s = await PaymentScenario.CreateAsync(status);
+        var voided = PaymentScenario.MakePayment(s.Invoice, 100m);
+        voided.VoidedAt = PaymentScenario.Now;
+        s.Db.Payments.Add(voided);
+        await s.Db.SaveChangesAsync();
+
+        var result = await new CancelInvoiceCommandHandler(s.Db, s.User)
+            .Handle(new CancelInvoiceCommand(s.Invoice.Id), CancellationToken.None);
+
+        result.Status.Should().Be(nameof(InvoiceStatus.Cancelled));
+        result.Payments.Should().ContainSingle();
+    }
 }

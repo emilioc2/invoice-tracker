@@ -7,7 +7,7 @@ export interface StatusCount {
 }
 
 // Mirrors backend `DashboardSummaryDto` — note `countsByStatus` is an array of `{status, count}`
-// objects, not a dictionary/record, and always has exactly 5 entries (one per `InvoiceStatus`
+// objects, not a dictionary/record, and always has exactly 6 entries (one per `InvoiceStatus`
 // value, zero-filled), so the frontend never needs to handle a missing bucket.
 export interface DashboardSummary {
   outstandingTotal: number;

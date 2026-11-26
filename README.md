@@ -1,10 +1,10 @@
 # Eternity Invoicing
 
-A multi-tenant invoice tracking system: businesses manage clients and invoices, track payment status through a defined workflow, and automatically notify clients by email when an invoice becomes overdue.
+A multi-tenant invoice tracking system: businesses manage clients and invoices, record full and partial payments, track payment status through a defined workflow, and automatically notify clients by email when an invoice becomes overdue.
 
 ## Overview
 
-Eternity Invoicing lets a business register, add clients, create and send invoices, and track them through `Draft → Unpaid → Overdue → Paid` (or `Cancelled`). A background pipeline detects overdue invoices and emails the client a reminder automatically; invoices themselves can be downloaded as a PDF and emailed directly from the app. Multiple people can belong to the same business (Owner/Staff roles), and the same person's login can belong to more than one business at once.
+Eternity Invoicing lets a business register, add clients, create and send invoices, record the payments they receive, and track each invoice through `Draft → Unpaid → PartiallyPaid → Paid`, with `Overdue` once the due date has passed (or `Cancelled`). The app records payments; it does not move money. A background pipeline detects overdue invoices and emails the client a reminder automatically; invoices themselves can be downloaded as a PDF and emailed directly from the app. Multiple people can belong to the same business (Owner/Staff roles), and the same person's login can belong to more than one business at once.
 
 ## Tech stack
 
@@ -120,13 +120,14 @@ npm test
 
 Beyond the automated suites above, here's a checklist for exercising the actual running app end-to-end (either [Option A or B](#local-development)):
 
-- **Auth** — register a business (creates its Owner user), log out/in, confirm a bad password is rejected, and that after 5 wrong passwords in a row even the correct one is rejected (same message) for 15 minutes, or until a password reset. Add a Staff user, log in as them, confirm Staff can't reach Owner-only actions (e.g. deactivating a user). Confirm the Owner account can't deactivate itself. Confirm the same login can belong to more than one business (switch between them if the UI exposes that).
+- **Auth** — register a business (creates its Owner user), log out/in, confirm a bad password is rejected, and that after 5 wrong passwords in a row even the correct one is rejected (same message) for 15 minutes, or until a password reset. Add a Staff user, log in as them, confirm Staff can't reach Owner-only actions (e.g. deactivating a user, or voiding a payment). Confirm the Owner account can't deactivate itself. Confirm the same login can belong to more than one business (switch between them if the UI exposes that).
 - **Clients** — create, edit, remove (soft delete — confirm it disappears from the default list but the invoices referencing it are unaffected) a client.
 - **Invoices** — create a Draft invoice with multiple line items, edit it while still Draft, then confirm the whole invoice (line items, due date, client, notes — everything) becomes locked once it's sent (`Draft → Unpaid`); the edit endpoint rejects any update outright once status isn't `Draft`, not just those few fields. Confirm invoice numbers are sequential per business (`INV-0001`, `INV-0002`, …) and that a second business's numbering starts independently at `INV-0001` too.
-- **Status workflow** — walk an invoice through `Draft → Unpaid → Paid` and separately `Draft → Unpaid → Cancelled`; confirm an `Overdue` invoice can also be cancelled but a `Paid` one cannot, and confirm `Overdue` only ever happens automatically (via the background scan below), never as a manual action.
-- **PDF** — download an invoice's PDF (`GET /api/invoices/{id}/pdf`) and confirm it renders the correct line items/totals.
+- **Status workflow** — walk an invoice through `Draft → Unpaid → Paid` and separately `Draft → Unpaid → Cancelled`; confirm an `Overdue` invoice with no payments can also be cancelled but a `PartiallyPaid` or `Paid` one cannot. `Overdue` is never set by hand: it comes from the background scan below, or from voiding a payment on an invoice that is already past due.
+- **Payments** — on a sent invoice, record a part payment (`Unpaid → PartiallyPaid`; an `Overdue` invoice stays `Overdue`), then the rest (`Paid`). "Mark paid" records one payment for whatever is still owed. A payment above the balance, or dated more than one day after today (UTC), is rejected. As the Owner, void a payment with a reason: it stays in the history, and the invoice returns to `Overdue` if past due, otherwise `PartiallyPaid` or `Unpaid`. Confirm Staff can record payments but get `403` on void, and that an archived invoice accepts neither.
+- **PDF** — download an invoice's PDF (`GET /api/invoices/{id}/pdf`) and confirm it renders the correct line items/totals, plus the amount paid and balance due once something has been paid.
 - **Multi-tenancy** — log in as a user from Business A, grab an invoice/client id from Business B (e.g. via its own session), and confirm requesting it returns `404`, not `403` or the actual data.
-- **Dashboard** — confirm the summary numbers (outstanding total, overdue count, status breakdown) match what you'd expect from the invoices you've created.
+- **Dashboard** — confirm the summary numbers (outstanding total, which is the sum of balances still due; overdue count; status breakdown) match what you'd expect from the invoices you've created.
 - **Email-triggering actions** — see the next section; this is the part worth checking deliberately rather than glancing past.
 
 ## Confirming emails are actually sent
@@ -138,7 +139,7 @@ There are two independent email-sending paths, and three ways to verify either o
 | Trigger | Flow |
 |---|---|
 | Manual — `POST /api/invoices/{id}/send` or `POST /api/invoices/{id}/resend-email` | Handler calls `IEmailSender.SendAsync` directly within the request; the response body's `emailDelivery.status` already tells you `Sent` or `Failed` with no further digging needed. |
-| Automatic overdue reminder | `OverdueInvoiceScannerService` (every `Kafka:OverdueScanIntervalMinutes`, default 15 min) flags, in batches of 100, `Unpaid`, non-archived invoices whose due date has fully passed (`DueDate` before 00:00 UTC today, so never on the due date itself) and writes an outbox row → `OutboxRelayService` (every `Kafka:OutboxRelayIntervalSeconds`, default 15s) publishes it to the `invoice-overdue` Kafka topic (a failed publish is retried after 15 s, doubling up to 1 h, and is never dropped) → `OverdueNotificationConsumer` consumes it and records a `Pending` `Notification` (it sends nothing) → `OverdueReminderDispatcher` (every `Reminders:DispatchIntervalSeconds`, default 15s) emails it, retrying a failure 1 min, 5 min, 30 min and 2 h later (five attempts in all). |
+| Automatic overdue reminder | `OverdueInvoiceScannerService` (every `Kafka:OverdueScanIntervalMinutes`, default 15 min) flags, in batches of 100, `Unpaid` or `PartiallyPaid`, non-archived invoices whose due date has fully passed (`DueDate` before 00:00 UTC today, so never on the due date itself) and writes an outbox row → `OutboxRelayService` (every `Kafka:OutboxRelayIntervalSeconds`, default 15s) publishes it to the `invoice-overdue` Kafka topic (a failed publish is retried after 15 s, doubling up to 1 h, and is never dropped) → `OverdueNotificationConsumer` consumes it and records a `Pending` `Notification` (it sends nothing) → `OverdueReminderDispatcher` (every `Reminders:DispatchIntervalSeconds`, default 15s) emails it, retrying a failure 1 min, 5 min, 30 min and 2 h later (five attempts in all). |
 
 ### Local default: no real email is sent unless you configure a Resend key
 
@@ -291,6 +292,7 @@ The frontend has no custom GitHub Actions workflow — Vercel's own git integrat
 - **AWS `t3.micro` RAM trade-off** — running Postgres + Kafka + the API together on a 1GB-RAM instance is tight. Mitigations actually applied: KRaft-mode Kafka (no Zookeeper), a trimmed Kafka JVM heap (`KAFKA_HEAP_OPTS=-Xmx384M -Xms384M` — the image's 1GB default heap alone exceeded the instance's total RAM), and a 2GB swap file on the instance. Kafka OOM'd on first boot before these were applied, confirming the trade-off is real, not theoretical.
 - **Why the Kubernetes manifests aren't live** — they exist purely to demonstrate container-orchestration literacy (Deployment/Service/PVC for each of the three components, plus ConfigMap/Secret for the API and Postgres), not because the project needs a cluster at this scale; a single EC2 instance running docker-compose is simpler and cheaper for one small app. The manifests were verified against a real local `kind` cluster, which caught three genuine Kubernetes-specific bugs in the process (see git history around the Kubernetes-manifests commit) that a Docker-only comparison never would have surfaced.
 - **Draft-only invoice editing** — line items, due date, and client can only change while an invoice is `Draft`; once sent, the only path forward is Cancel + recreate. This keeps the "what the client was actually sent" question unambiguous, at the cost of not supporting in-place corrections to a sent invoice.
+- **Payment ledger with voiding, not editing** — each payment is its own row and is never deleted; a mistake is voided (Owner only) with a reason. The invoice stores the sum of non-voided payments, updated in the same transaction and protected by the invoice's concurrency token, so two concurrent payments cannot overpay it (the loser gets `409`). Each record request carries an idempotency key, so a retry does not record the payment twice. Invoices already `Paid` before this existed are given one backfilled payment by the migration.
 - **Centralized status transitions (`TransitionTo`)** — `Invoice`, `Client`, and `UserBusinessMembership` each guard their own status changes through a single domain method rather than letting every caller re-implement "is this transition legal," so the transition rules live in exactly one place per entity.
 - **Soft delete via `Status`/`ArchivedAt`, never a hard delete** — a removed client or archived invoice simply stops appearing in default list views; the row (and its history) is never destroyed.
 - **Per-business invoice numbering under concurrency** — `INV-0001`, `INV-0002`, etc., scoped per business, generated via an atomic `INSERT ... ON CONFLICT DO UPDATE` upsert on `BusinessInvoiceCounter` (deliberately not explicit row-locking, and not a native Postgres sequence, which would mean dynamically running `CREATE SEQUENCE` for every business created at runtime).
@@ -305,7 +307,8 @@ The frontend has no custom GitHub Actions workflow — Vercel's own git integrat
 
 The first five tie back to `source_documents/requirements.md`'s explicit out-of-scope list; the rest are operational limitations of the current deployment, not scope decisions:
 
-- No real payment gateway integration — `Paid` is a manual status flip, not a captured payment.
+- No real payment gateway integration — payments are records entered by the business, not captured money.
+- No refunds, credit notes, overpayments or client credit.
 - No recurring invoices or invoice templates.
 - No multi-currency support or i18n (amounts are formatted as ZAR).
 - No live Kubernetes cluster (manifests only — see above).

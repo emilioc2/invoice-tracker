@@ -72,6 +72,7 @@ public class UpdateInvoiceCommandHandlerTests
     [InlineData(InvoiceStatus.Overdue)]
     [InlineData(InvoiceStatus.Paid)]
     [InlineData(InvoiceStatus.Cancelled)]
+    [InlineData(InvoiceStatus.PartiallyPaid)]
     public async Task NonDraftInvoice_RejectsPaymentDetailsChange_AndLeavesItUnchanged(InvoiceStatus startingStatus)
     {
         using var db = TestApplicationDbContext.Create();

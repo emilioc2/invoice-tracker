@@ -2,6 +2,7 @@ using System.Globalization;
 using InvoiceTracker.Application.Common.Interfaces;
 using InvoiceTracker.Application.Common.Models;
 using InvoiceTracker.Domain.Entities;
+using InvoiceTracker.Domain.Enums;
 using QuestPDF.Fluent;
 using QuestPDF.Helpers;
 using QuestPDF.Infrastructure;
@@ -54,6 +55,10 @@ public class QuestPdfInvoiceGenerator : IPdfGenerator
         return Task.FromResult(bytes);
     }
 
+    /// <summary>The status as the client reads it on the PDF.</summary>
+    public static string StatusLabel(InvoiceStatus status) =>
+        status == InvoiceStatus.PartiallyPaid ? "Partially paid" : status.ToString();
+
     private static void ComposeHeader(IContainer container, Invoice invoice, Client client, Business business)
     {
         container.Column(column =>
@@ -70,7 +75,7 @@ public class QuestPdfInvoiceGenerator : IPdfGenerator
                 {
                     invoiceInfoColumn.Item().AlignRight().Text("INVOICE").FontSize(20).Bold();
                     invoiceInfoColumn.Item().AlignRight().Text(invoice.InvoiceNumber).FontSize(12);
-                    invoiceInfoColumn.Item().AlignRight().Text(invoice.Status.ToString());
+                    invoiceInfoColumn.Item().AlignRight().Text(StatusLabel(invoice.Status));
                 });
             });
 
@@ -137,6 +142,21 @@ public class QuestPdfInvoiceGenerator : IPdfGenerator
                     row.RelativeItem().Text("Total").Bold();
                     row.ConstantItem(100).AlignRight().Text(CurrencyFormatter.Format(invoice.Total)).Bold();
                 });
+
+                if (invoice.AmountPaid > 0)
+                {
+                    summaryColumn.Item().Row(row =>
+                    {
+                        row.RelativeItem().Text("Amount paid");
+                        row.ConstantItem(100).AlignRight().Text(CurrencyFormatter.Format(invoice.AmountPaid));
+                    });
+
+                    summaryColumn.Item().Row(row =>
+                    {
+                        row.RelativeItem().Text("Balance due").Bold();
+                        row.ConstantItem(100).AlignRight().Text(CurrencyFormatter.Format(invoice.BalanceDue)).Bold();
+                    });
+                }
             });
 
             if (!string.IsNullOrWhiteSpace(invoice.Notes))

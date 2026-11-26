@@ -73,20 +73,37 @@ public class DashboardSummaryTests : IntegrationTestBase
         await SeedInvoiceAsync(auth.BusinessId!.Value, clientDto.Id, InvoiceStatus.Overdue, 500m);
         await SeedInvoiceAsync(auth.BusinessId!.Value, clientDto.Id, InvoiceStatus.Overdue, 600m);
 
+        // One PartiallyPaid (700, 100 paid) and one partly paid Overdue (800, 300 paid): only the
+        // balances are outstanding.
+        async Task PayAsync(Guid invoiceId, decimal amount) =>
+            (await client.PostAsJsonAsync($"/api/invoices/{invoiceId}/payments", new
+            {
+                amount,
+                paidAt = DateTime.UtcNow.ToString("yyyy-MM-dd"),
+                idempotencyKey = Guid.NewGuid()
+            })).EnsureSuccessStatusCode();
+
+        var partlyPaid = await CreateInvoiceAsync(700m);
+        await client.PostAsync($"/api/invoices/{partlyPaid.Id}/send", null);
+        await PayAsync(partlyPaid.Id, 100m);
+        var partlyPaidOverdueId = await SeedInvoiceAsync(auth.BusinessId!.Value, clientDto.Id, InvoiceStatus.Overdue, 800m);
+        await PayAsync(partlyPaidOverdueId, 300m);
+
         var summaryResponse = await client.GetAsync("/api/dashboard/summary");
         summaryResponse.StatusCode.Should().Be(HttpStatusCode.OK);
         var summary = await summaryResponse.Content.ReadFromJsonAsync<DashboardSummaryDto>();
 
-        summary!.OverdueCount.Should().Be(2);
-        // Outstanding = Unpaid (200) + Overdue (500 + 600) = 1300.
-        summary.OutstandingTotal.Should().Be(1300m);
+        summary!.OverdueCount.Should().Be(3);
+        // Outstanding = Unpaid (200) + Overdue (500 + 600 + 500 due) + PartiallyPaid (600 due).
+        summary.OutstandingTotal.Should().Be(2400m);
 
-        summary.CountsByStatus.Should().HaveCount(5);
+        summary.CountsByStatus.Should().HaveCount(6);
+        summary.CountsByStatus.Single(s => s.Status == "PartiallyPaid").Count.Should().Be(1);
         summary.CountsByStatus.Single(s => s.Status == "Draft").Count.Should().Be(2);
         summary.CountsByStatus.Single(s => s.Status == "Unpaid").Count.Should().Be(1);
         summary.CountsByStatus.Single(s => s.Status == "Paid").Count.Should().Be(1);
         summary.CountsByStatus.Single(s => s.Status == "Cancelled").Count.Should().Be(1);
-        summary.CountsByStatus.Single(s => s.Status == "Overdue").Count.Should().Be(2);
+        summary.CountsByStatus.Single(s => s.Status == "Overdue").Count.Should().Be(3);
     }
 
     [Fact]
