@@ -38,6 +38,7 @@ public class InvoiceStatusTransitionTests
         { InvoiceStatus.Overdue, InvoiceStatus.Paid },
         { InvoiceStatus.Draft, InvoiceStatus.Cancelled },
         { InvoiceStatus.Unpaid, InvoiceStatus.Cancelled },
+        { InvoiceStatus.Overdue, InvoiceStatus.Cancelled },
     };
 
     public static TheoryData<InvoiceStatus, InvoiceStatus> IllegalTransitions()
@@ -51,6 +52,7 @@ public class InvoiceStatusTransitionTests
             (InvoiceStatus.Overdue, InvoiceStatus.Paid),
             (InvoiceStatus.Draft, InvoiceStatus.Cancelled),
             (InvoiceStatus.Unpaid, InvoiceStatus.Cancelled),
+            (InvoiceStatus.Overdue, InvoiceStatus.Cancelled),
         };
 
         var data = new TheoryData<InvoiceStatus, InvoiceStatus>();

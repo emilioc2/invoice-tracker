@@ -120,6 +120,34 @@ describe("InvoiceDetailPage — Resend button visibility", () => {
   });
 });
 
+// requirements.md's status workflow: Draft/Unpaid/Overdue can be cancelled; Paid cannot, and
+// Cancelled is terminal.
+describe("InvoiceDetailPage — Cancel invoice button visibility", () => {
+  beforeEach(() => {
+    seedAuthenticatedSession();
+  });
+
+  it.each(["Draft", "Unpaid", "Overdue"] as const)(
+    "shows a Cancel invoice button for a %s invoice",
+    async (status) => {
+      renderDetailPage(buildInvoice({ status }));
+
+      expect(await screen.findByText("INV-0001")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /cancel invoice/i })).toBeInTheDocument();
+    },
+  );
+
+  it.each(["Paid", "Cancelled"] as const)(
+    "does not show a Cancel invoice button for a %s invoice",
+    async (status) => {
+      renderDetailPage(buildInvoice({ status }));
+
+      expect(await screen.findByText("INV-0001")).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: /cancel invoice/i })).not.toBeInTheDocument();
+    },
+  );
+});
+
 describe("InvoiceDetailPage — Send email delivery outcome", () => {
   beforeEach(() => {
     seedAuthenticatedSession();

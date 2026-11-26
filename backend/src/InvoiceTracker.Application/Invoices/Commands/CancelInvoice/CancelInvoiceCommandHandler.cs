@@ -28,15 +28,15 @@ public class CancelInvoiceCommandHandler : IRequestHandler<CancelInvoiceCommand,
             .Include(i => i.LineItems)
             .GetForBusinessOrThrowAsync(request.Id, businessId, "Invoice not found.", cancellationToken);
 
-        // Per the status workflow: only Draft/Unpaid can be cancelled — not Overdue, and
-        // never once Paid. TransitionTo encodes this centrally (see Invoice.cs).
+        // Per the status workflow: Draft/Unpaid/Overdue can be cancelled — never once Paid,
+        // and Cancelled is terminal. TransitionTo encodes this centrally (see Invoice.cs).
         try
         {
             invoice.TransitionTo(InvoiceStatus.Cancelled);
         }
         catch (InvalidInvoiceStatusTransitionException)
         {
-            throw new BadRequestException("Only a Draft or Unpaid invoice can be cancelled.");
+            throw new BadRequestException("Only a Draft, Unpaid, or Overdue invoice can be cancelled.");
         }
 
         invoice.LastModifiedDate = DateTime.UtcNow;

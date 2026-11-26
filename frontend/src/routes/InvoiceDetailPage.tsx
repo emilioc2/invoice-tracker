@@ -183,7 +183,9 @@ export function InvoiceDetailPage() {
           {(invoice.status === "Unpaid" || invoice.status === "Overdue") && (
             <Button onClick={() => openAction("markPaid")}>Mark paid</Button>
           )}
-          {(invoice.status === "Draft" || invoice.status === "Unpaid") && (
+          {(invoice.status === "Draft" ||
+            invoice.status === "Unpaid" ||
+            invoice.status === "Overdue") && (
             <Button variant="destructive" onClick={() => openAction("cancel")}>
               Cancel invoice
             </Button>

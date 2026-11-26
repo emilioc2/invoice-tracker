@@ -138,7 +138,8 @@ public class OverdueNotificationConsumer : BackgroundService
     /// <summary>
     /// Returns whether the offset for this message is safe to commit: <c>true</c> once the
     /// Notification row has reached <see cref="NotificationStatus.Sent"/> (including the
-    /// already-processed skip case), <c>false</c> if it ended up <see cref="NotificationStatus.Failed"/>
+    /// already-processed skip case) or the invoice status check found the invoice no longer
+    /// <see cref="InvoiceStatus.Overdue"/>, <c>false</c> if it ended up <see cref="NotificationStatus.Failed"/>
     /// — the caller must leave the offset uncommitted in that case so Kafka redelivery remains the
     /// retry path for Failed rows, per this class's crash-safety design.
     ///
@@ -177,19 +178,40 @@ public class OverdueNotificationConsumer : BackgroundService
             return true;
         }
 
+        // Invoice status check: the invoice may have been cancelled or paid since the event was
+        // queued. Scoped by both invoiceId and businessId; PaymentDetails (needed for the body
+        // below) is fetched by the same query.
+        var invoice = await dbContext.Invoices
+            .Where(i => i.Id == @event.InvoiceId && i.BusinessId == @event.BusinessId)
+            .Select(i => new { i.Status, i.PaymentDetails })
+            .FirstOrDefaultAsync(cancellationToken);
+
+        // A missing invoice deliberately falls through: PDF generation below fails to load it,
+        // which leaves the row as Failed.
+        if (invoice is not null && invoice.Status != InvoiceStatus.Overdue)
+        {
+            // No reminder for an invoice that is no longer owed. No row is created if none exists;
+            // an unfinished (Pending/Failed) one is closed out as Failed.
+            if (notification is not null)
+            {
+                notification.Status = NotificationStatus.Failed;
+                await dbContext.SaveChangesAsync(cancellationToken);
+            }
+
+            _logger.LogInformation(
+                "Invoice {InvoiceId} is {Status}, not Overdue; skipping reminder for event {EventId}.",
+                @event.InvoiceId, invoice.Status, @event.EventId);
+            return true;
+        }
+
         // Letter-format subject/body (greeting, amount due, due date, closing) per requirements.md's
         // "Overdue reminder email content" — built from the event's own fields rather than a second
         // database round trip, since InvoiceOverdueEvent already carries everything the template
-        // needs. PaymentDetails is the one exception: it isn't on the lightweight event, so it's
-        // fetched here with its own small query. See InvoiceEmailContentBuilder.BuildOverdueReminder's
+        // needs. PaymentDetails is the one exception: it isn't on the lightweight event, so it
+        // comes from the invoice lookup above. See InvoiceEmailContentBuilder.BuildOverdueReminder's
         // doc comment.
-        var paymentDetails = await dbContext.Invoices
-            .Where(i => i.Id == @event.InvoiceId && i.BusinessId == @event.BusinessId)
-            .Select(i => i.PaymentDetails)
-            .FirstOrDefaultAsync(cancellationToken);
-
         var (subject, body) = InvoiceEmailContentBuilder.BuildOverdueReminder(
-            @event.InvoiceNumber, @event.ClientName, @event.TotalAmount, @event.DueDate, paymentDetails);
+            @event.InvoiceNumber, @event.ClientName, @event.TotalAmount, @event.DueDate, invoice?.PaymentDetails);
 
         if (notification is null)
         {

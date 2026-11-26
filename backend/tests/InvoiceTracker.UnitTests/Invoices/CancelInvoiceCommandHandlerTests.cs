@@ -8,8 +8,8 @@ namespace InvoiceTracker.UnitTests.Invoices;
 
 /// <summary>
 /// Status-transition unit tests for <see cref="CancelInvoiceCommandHandler"/>
-/// (Draft/Unpaid -> Cancelled) per architecture.md's test plan: both valid starting statuses
-/// succeed; every other starting status is rejected — explicitly including Paid -> Cancelled,
+/// (Draft/Unpaid/Overdue -> Cancelled) per architecture.md's test plan: every valid starting status
+/// succeeds; every other starting status is rejected — explicitly including Paid -> Cancelled,
 /// which requirements.md calls out by name as never allowed.
 /// </summary>
 public class CancelInvoiceCommandHandlerTests
@@ -17,7 +17,8 @@ public class CancelInvoiceCommandHandlerTests
     [Theory]
     [InlineData(InvoiceStatus.Draft)]
     [InlineData(InvoiceStatus.Unpaid)]
-    public async Task DraftOrUnpaidInvoice_IsCancelledSuccessfully(InvoiceStatus startingStatus)
+    [InlineData(InvoiceStatus.Overdue)]
+    public async Task DraftUnpaidOrOverdueInvoice_IsCancelledSuccessfully(InvoiceStatus startingStatus)
     {
         using var db = TestApplicationDbContext.Create();
         var business = InvoiceSeeding.MakeBusiness();
@@ -61,15 +62,13 @@ public class CancelInvoiceCommandHandlerTests
         reloaded.Status.Should().Be(InvoiceStatus.Paid);
     }
 
-    [Theory]
-    [InlineData(InvoiceStatus.Overdue)]
-    [InlineData(InvoiceStatus.Cancelled)]
-    public async Task OverdueOrAlreadyCancelledInvoice_CannotBeCancelledAgain_ThrowsBadRequest(InvoiceStatus startingStatus)
+    [Fact]
+    public async Task AlreadyCancelledInvoice_CannotBeCancelledAgain_ThrowsBadRequest()
     {
         using var db = TestApplicationDbContext.Create();
         var business = InvoiceSeeding.MakeBusiness();
         var client = InvoiceSeeding.MakeClient(business.Id);
-        var invoice = InvoiceSeeding.MakeInvoice(business.Id, client.Id, startingStatus);
+        var invoice = InvoiceSeeding.MakeInvoice(business.Id, client.Id, InvoiceStatus.Cancelled);
 
         db.Businesses.Add(business);
         db.Clients.Add(client);
@@ -83,7 +82,7 @@ public class CancelInvoiceCommandHandlerTests
         await act.Should().ThrowAsync<BadRequestException>();
 
         var reloaded = db.Invoices.Single(i => i.Id == invoice.Id);
-        reloaded.Status.Should().Be(startingStatus);
+        reloaded.Status.Should().Be(InvoiceStatus.Cancelled);
     }
 
     [Fact]

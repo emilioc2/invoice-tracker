@@ -3,8 +3,10 @@ using System.Net.Http.Json;
 using FluentAssertions;
 using InvoiceTracker.Application.Clients.Common;
 using InvoiceTracker.Application.Common.Models;
+using InvoiceTracker.Application.Dashboard.Queries.GetDashboardSummary;
 using InvoiceTracker.Application.Invoices.Commands.SendInvoice;
 using InvoiceTracker.Application.Invoices.Common;
+using InvoiceTracker.Domain.Enums;
 using InvoiceTracker.IntegrationTests.Infrastructure;
 
 namespace InvoiceTracker.IntegrationTests.Tests;
@@ -135,6 +137,35 @@ public class InvoiceCrudTests : IntegrationTestBase
         getResponse.StatusCode.Should().Be(HttpStatusCode.OK);
         var fetched = await getResponse.Content.ReadFromJsonAsync<InvoiceDto>();
         fetched!.ArchivedAt.Should().NotBeNull();
+    }
+
+    [Fact]
+    public async Task Cancel_OverdueInvoice_Succeeds_LeavesOutstandingTotals_AndIsTerminal()
+    {
+        var (client, auth) = await RegisterBusinessAsync("invoice-cancel-overdue");
+        var clientId = await CreateActiveClientAsync(client);
+        // Seeded directly: only the Kafka scanner sets Overdue, and it doesn't run in this suite.
+        var invoiceId = await SeedInvoiceAsync(auth.BusinessId!.Value, clientId, InvoiceStatus.Overdue, 500m);
+
+        var cancelResponse = await client.PostAsync($"/api/invoices/{invoiceId}/cancel", null);
+        cancelResponse.StatusCode.Should().Be(HttpStatusCode.OK);
+        (await cancelResponse.Content.ReadFromJsonAsync<InvoiceDto>())!.Status.Should().Be("Cancelled");
+
+        var fetched = await client.GetFromJsonAsync<InvoiceDto>($"/api/invoices/{invoiceId}");
+        fetched!.Status.Should().Be("Cancelled");
+        fetched.ArchivedAt.Should().BeNull();
+
+        var summary = await client.GetFromJsonAsync<DashboardSummaryDto>("/api/dashboard/summary");
+        summary!.OverdueCount.Should().Be(0);
+        summary.OutstandingTotal.Should().Be(0m);
+
+        // Cancelled is terminal.
+        (await client.PostAsync($"/api/invoices/{invoiceId}/cancel", null))
+            .StatusCode.Should().Be(HttpStatusCode.BadRequest);
+        (await client.PostAsync($"/api/invoices/{invoiceId}/mark-paid", null))
+            .StatusCode.Should().Be(HttpStatusCode.BadRequest);
+        (await client.PostAsync($"/api/invoices/{invoiceId}/send", null))
+            .StatusCode.Should().Be(HttpStatusCode.BadRequest);
     }
 
     [Fact]

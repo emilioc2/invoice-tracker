@@ -3,5 +3,5 @@ using MediatR;
 
 namespace InvoiceTracker.Application.Invoices.Commands.CancelInvoice;
 
-/// <summary>Draft/Unpaid → Cancelled. Not allowed once Paid (or already Overdue/Cancelled).</summary>
+/// <summary>Draft/Unpaid/Overdue → Cancelled. Not allowed once Paid (or already Cancelled).</summary>
 public record CancelInvoiceCommand(Guid Id) : IRequest<InvoiceDto>;

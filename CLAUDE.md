@@ -28,7 +28,7 @@ These two documents are authoritative. If something here conflicts with them, th
 - **Validation**: a FluentValidation validator per command/query, run automatically via the `ValidationBehavior` MediatR pipeline — handlers assume input is already valid.
 - **Soft delete**: use `ArchivedAt` (nullable timestamp) on Client and Invoice, never a hard delete. `null` = active.
 - **Invoice edit lock**: `PUT /api/invoices/{id}` only works while `Status = Draft`. Once sent (`Unpaid`), line items/due date/client are immutable — further changes mean Cancel + recreate.
-- **Invoice status workflow**: `Draft → Unpaid → Overdue → Paid`, `Draft/Unpaid → Cancelled` (not allowed once `Paid`).
+- **Invoice status workflow**: `Draft → Unpaid → Overdue → Paid`, `Draft/Unpaid/Overdue → Cancelled` (not allowed once `Paid`; `Cancelled` is terminal).
 - **Kafka reliability**: status changes that need to publish an event use the transactional outbox pattern (`OutboxMessage` table) — never publish to Kafka directly inside the same method that updates the database.
 - **Idempotency (crash-safe, not just redelivery-safe)**: the Kafka consumer writes a `Notification` row as `Status = Pending` *before* calling `IEmailSender`, then updates it to `Sent`/`Failed` after. A `SourceEventId` match with `Status = Sent` is skipped; a match with `Status = Pending` is retried. Never check-then-send-then-record — that ordering has a crash window that causes real duplicate sends.
 - **Per-business invoice numbering**: `INV-0001`, `INV-0002`, scoped per business, generated transactionally via a `BusinessInvoiceCounter` row under row-level locking — not a native Postgres sequence (impractical for tenants created at runtime).

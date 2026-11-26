@@ -31,7 +31,7 @@ Eternity Invoicing is a multi-tenant web application that allows businesses to m
 - **Notification** — record of an email-based notification sent to a client: an overdue reminder (automatic, via the Kafka pipeline) or an invoice-sent/resent copy (manual, via Send/Resend — see "Invoice email delivery" below). `Id, InvoiceId, NotificationType (OverdueReminder | InvoiceSent), Status (Pending | Sent | Failed), SentAt (nullable), Channel, Message, SourceEventId`. `SourceEventId` (unique) ties the notification back to what triggered it: the Kafka event's `eventId` for an `OverdueReminder`, or a freshly generated `Guid` per attempt for an `InvoiceSent` row (Send and Resend each generate their own `SourceEventId` — there is no Kafka event on this path). The row is inserted as `Pending` *before* the send is attempted, not after, in both cases — so a crash between sending and recording never results in the same event being processed twice, and (for the Send/Resend path) never silently loses the fact that an attempt was made. See `architecture.md`'s consumer design and "Invoice email delivery" section for the full sequences.
 
 ### Status workflow
-`Draft → Unpaid` (manual, business finalizes/sends — this is also the moment `IssueDate` is set) → `Unpaid → Overdue` (automatic, background job once `DueDate` passes unpaid) → `Unpaid/Overdue → Paid` (manual) → `Draft/Unpaid → Cancelled` (manual; not allowed once Paid).
+`Draft → Unpaid` (manual, business finalizes/sends — this is also the moment `IssueDate` is set) → `Unpaid → Overdue` (automatic, background job once `DueDate` passes unpaid) → `Unpaid/Overdue → Paid` (manual) → `Draft/Unpaid/Overdue → Cancelled` (manual; not allowed once Paid). `Cancelled` is terminal: no transition leads out of it.
 
 ### Permissions
 Role is now a property of a `UserBusinessMembership`, not of a person's identity — the same identity can be Owner of one business and Staff of another, each independently.
@@ -85,6 +85,15 @@ Because email delivery isn't guaranteed, a business can **resend** the same invo
 **Accepted limitation:** unlike the Kafka-driven overdue-reminder path, nothing automatically retries a `Pending` `Notification` row left behind by a process crash mid-send on this path — there is no event to redeliver. A human notices (e.g. a `Failed` or stuck `Pending` row in the Notifications list) and resends manually.
 
 **Overdue reminder email content:** the automatic, Kafka-driven overdue reminder (`NotificationType = OverdueReminder`) is structured the same way as the Send/Resend invoice email above — a greeting, the invoice's amount due and due date, and a closing line — with the invoice PDF attached, instead of a single bare status sentence with no attachment. The wording differs because the framing differs (a reminder that payment is late, not "here's a copy of your invoice"), but a client reading either email should recognize them as the same kind of correspondence from the same business. For the same reason, when the invoice's `PaymentDetails` is set, the overdue reminder's body also includes the payment-details line, not just the attached PDF — treating the body text inconsistently with the Send/Resend email (payment details in the PDF but silently missing from the reminder's own text) would undercut the "same kind of correspondence" goal this section already states; when `PaymentDetails` is null/empty, the line is omitted here too, same as Send/Resend. The Kafka event itself stays lightweight (invoice/client summary fields only, no line items) — the consumer sources the PDF and the full invoice detail itself from the database, the same way the Send/Resend handlers do. See `architecture.md`'s `OverdueNotificationConsumer` section for the exact sequence and template.
+
+**No reminder for an invoice that is no longer owed:** an invoice can change status (e.g. to `Cancelled` or `Paid`) after its overdue event is queued and before the consumer processes it.
+
+- When the consumer processes an overdue event that has no `Sent` `Notification`, the system shall look up the invoice's current status, scoped by the event's `invoiceId` and `businessId`.
+- If the invoice is found and its status is not `Overdue`, then the system shall not generate the invoice PDF and shall not send the reminder email.
+- If the invoice is found, its status is not `Overdue`, and no `Notification` row exists for the event, then the system shall not create one.
+- If the invoice is found, its status is not `Overdue`, and a `Pending` or `Failed` `Notification` row exists for the event, then the system shall leave or set that row as `Failed`.
+- If the invoice is found and its status is not `Overdue`, then the system shall treat the event as handled and commit its Kafka offset.
+- If the invoice cannot be found, then the system shall record the event's `Notification` row as `Failed`.
 
 ## In scope
 
