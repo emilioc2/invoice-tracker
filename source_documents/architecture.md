@@ -289,6 +289,20 @@ Implements `requirements.md`'s "Partial payments".
 
 **Migration.** Adds the `Payments` table and `Invoices.AmountPaid`, and replaces the scanner's partial index. For every `Paid` invoice with `Total > 0` (archived ones included) it inserts one payment: `Amount = Total`, `PaidAt` = the date of the invoice's `LastModifiedDate` (the closest available record of when it was paid), `Method` null, `Reference = "Recorded before payment tracking"`, a generated `IdempotencyKey`, `RecordedByUserId` null; and sets `AmountPaid = Total`.
 
+## Input precision and totals
+
+Implements `requirements.md`'s "Invoice amounts and precision".
+
+**Storage.** `InvoiceLineItems.Quantity` and `UnitPrice` stay `numeric(18,2)`. `Invoices.TaxRate` is widened from `numeric(5,4)` to `numeric(7,6)`, so a percentage with 4 decimals (a fraction with 6) is stored exactly. An EF Core migration changes only the column type; it updates no value and recalculates no total.
+
+**API validation.** `InvoiceLineItemRequestValidator` (used by create and update) rejects a `Quantity` or `UnitPrice` for which `value != Math.Round(value, 2)`. `CreateInvoiceCommandValidator` and `UpdateInvoiceCommandValidator` reject a `TaxRate` for which `value != Math.Round(value, 6)`, in addition to the existing 0 to 1 range; the two share this rule through `RuleBuilderExtensions`. Failures use the existing validation error shape, keyed `TaxRate`, `LineItems[i].Quantity` and `LineItems[i].UnitPrice`. Because no accepted value is rounded on save, the handlers compute totals from exactly the values that are stored.
+
+**Form.** `invoiceSchema` applies the same limits to the parsed numbers (`quantity` and `unitPrice` at most 2 decimals, `taxRatePercent` at most 4), counted without floating-point arithmetic such as `x * 100 % 1`.
+
+**Percentage and fraction.** Plain `percent / 100` can produce a value with more than 6 decimals, which the API would now reject. One shared helper converts in each direction: to the fraction, `Math.round(percent * 10000) / 1000000`; to the percentage, `Math.round(fraction * 1000000) / 10000`. The submitted `taxRate` and the totals preview (`calculateInvoiceTotals`) use the same converted value. The edit form's pre-fill uses the second conversion.
+
+**Display.** The invoice detail page and `QuestPdfInvoiceGenerator` show the tax percentage with up to 4 decimals, without trailing zeros (the PDF format `0.####`).
+
 ## Optimistic concurrency on `Invoice`
 
 `Invoice` uses PostgreSQL's `xmin` system column as its EF Core concurrency token. PostgreSQL changes `xmin` whenever the row is updated, so no data column is added. Each save of an existing invoice succeeds only if the row's `xmin` still matches the value read; otherwise EF Core raises `DbUpdateConcurrencyException`. This enforces `requirements.md`'s "Concurrent changes to an invoice".
@@ -639,6 +653,16 @@ Pages call these hooks directly (`const { data, isLoading } = useInvoicesQuery(f
 
 **Conflict (`409`) handling:** when an invoice action (send, mark-paid, record payment, void payment, cancel, archive — from the detail page or the list) or an edit save returns `409`, the UI shows the response's `title` to the user and refetches the invoice, so the user reviews its current state before retrying. The refetch belongs in the invoice mutation hooks (invalidating the invoice's query keys on a `409`), the same place as the success invalidation above. The UI does not retry the request automatically.
 
+**Rejected record-payment and mark-paid requests:** `useRecordPaymentMutation` and `useMarkInvoicePaidMutation` invalidate the `['invoices']` keys and `['dashboard', 'summary']` on every error, not only on `409`. On `400`, the "Record payment" dialog or the "Mark paid" confirmation stays open and the returned message is shown. The record dialog takes its balance, and builds its Zod schema, from the live invoice query, so it picks up the refetched balance while keeping the typed values and the same idempotency key (nothing was recorded). It stays open even if the refetched invoice can no longer take a payment; the user closes it. `409` keeps the behaviour above: the dialog closes and the message is shown on the page.
+
+**Edit form after a `409`:** `InvoiceFormPage` holds a conflict state, set when the update mutation returns `409`. While it is set and the refetched invoice is `Draft`, the page shows the response's `title` with "Reload current invoice" and "Keep my changes", Save is disabled and the submit handler does nothing. Typed values are never replaced by the background refetch.
+
+- "Reload current invoice" fetches the invoice again and, only if that succeeds, resets the form to the fetched values (so the form is no longer dirty) and clears the conflict state and error. If it fails, the form and the warning are unchanged.
+- "Keep my changes" clears the conflict state and error and changes no value. The next Save is an ordinary `PUT` of the whole form, which the server accepts because it reads the current row.
+- If the refetched invoice is not `Draft`, the existing read-only notice is shown instead.
+
+No API change: the client still sends no invoice version (see "Optimistic concurrency on `Invoice`").
+
 **Forms pattern** — a Zod schema defines both the TypeScript type and the validation rules, wired into React Hook Form via `zodResolver`:
 
 ```ts
@@ -654,6 +678,8 @@ export type InvoiceFormValues = z.infer<typeof invoiceSchema>;
 const form = useForm<InvoiceFormValues>({ resolver: zodResolver(invoiceSchema) });
 ```
 
+The example is abbreviated. The real invoice schema also covers the tax rate and the decimal-place limits in "Input precision and totals".
+
 ## Test plan
 
 ### Backend unit tests (`InvoiceTracker.UnitTests` — xUnit, FluentAssertions, NSubstitute)
@@ -662,6 +688,7 @@ Pure domain/application logic, no database, no network:
 - Status transitions — every valid transition listed under "Domain invariants" succeeds, every invalid one is rejected (e.g. `Paid→Cancelled`, `PartiallyPaid→Cancelled`, cancel with `AmountPaid > 0`, and any transition out of `Cancelled`) for `Invoice`; the same pattern for `Client` (`Active→Removed` succeeds, there is no reverse transition to test) and `User` (`Active→Deactivated` and `Deactivated→Active` both succeed, since `UserStatus` is explicitly bidirectional)
 - Overdue detection (cutoff is 00:00 UTC on the current UTC date) — `Unpaid` or `PartiallyPaid`, not archived, due yesterday (including 23:59:59 UTC yesterday) → should flip; due today (at 00:00 UTC or any later time today, including a time earlier than the current instant) → should not; the same invoice due today → should flip once the current UTC date is the following day; archived → should not; already `Paid`/`Cancelled`/`Overdue` → never reprocessed
 - Totals calculation — `LineTotal = Quantity × UnitPrice`, `Subtotal` = sum of line totals, `TaxAmount = Subtotal × TaxRate`, `Total = Subtotal + TaxAmount`, each rounded to 2 decimals away from zero (including midpoint cases, and `Subtotal` summing the rounded line totals)
+- Input precision — create and update validators accept `quantity` and `unitPrice` with 2 decimals (and trailing zeros such as `1.500`) and reject 3; accept `taxRate` `0.07125` and `0.14975` and 6 decimals, and reject 7
 - Invoice numbering format — `INV-0001` → `INV-0002` sequencing logic in isolation (concurrency-safety is covered at the integration level, below)
 - FluentValidation validators — e.g. `CreateInvoiceCommandValidator` rejects empty line items, negative quantity/price, missing `ClientId`
 - Command handlers — using EF Core's in-memory provider (fast, no real Postgres) rather than mocking `DbContext` directly: e.g. `MarkInvoicePaidCommandHandler` throws for an invoice not in `Unpaid`/`PartiallyPaid`/`Overdue`
@@ -737,6 +764,7 @@ Full HTTP pipeline, real database, real migrations:
   - an Owner-created Staff identity and a registered Owner both have `LockoutEnabled = true`; the migration enables it on an existing identity that had it off
 - Multi-tenancy isolation — Business A creates a client, an invoice, and (indirectly, via an overdue invoice) a notification; Business B's JWT requests each of the three → `404`, proving the BusinessId-scoping rule holds at the HTTP layer for all three resources, not just one
 - Client & Invoice CRUD — including the Draft-only edit lock, and that removing a Client (`Status → Removed`) or archiving an Invoice (`ArchivedAt`) each hides the record from the default list without deleting it
+- Input precision (real Postgres) — tax rates `0.07125` and `0.14975` read back unchanged; create, `GET` and a re-save with the same values return identical totals; too many decimals returns `400` and saves nothing; the migration leaves existing tax rates and totals unchanged
 - Invoice numbering concurrency — fire concurrent create-invoice requests for the same business, assert no duplicate numbers (proves the row-locking counter approach under contention)
 - Invoice write conflicts (real Postgres, since the in-memory provider has no `xmin`) — force each conflict deterministically by committing a competing change between the writer's read and its save, not by relying on timing:
   - each of update, send, mark-paid, record payment, void payment, cancel, and archive returns `409` with a `title`, and the competing change remains intact
@@ -802,6 +830,9 @@ A handful of the highest-value cases, not exhaustive coverage:
 - `ProtectedRoute` redirects when unauthenticated
 - Invoice list status filter produces the right query params against a mocked API
 - A `409` from an invoice action or edit shows the returned message and refetches the invoice
+- Invoice form precision: 3 decimals in quantity or unit price, or 5 in the tax percentage, blocks submission; 7.125% and 14.975% are submitted as `0.07125` and `0.14975`, preview the server's totals, and pre-fill unchanged on edit
+- A `400` from record payment or mark paid keeps the dialog open, shows the message and refetches the invoice; the record dialog then shows and validates against the new balance
+- Edit form after a `409`: typed values stay and Save is disabled until a choice; "Reload current invoice" loads server values; "Keep my changes" keeps typed values and the next Save sends them; a non-`Draft` invoice shows the read-only notice with no choices
 
 ## README outline
 

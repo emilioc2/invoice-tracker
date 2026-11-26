@@ -4,15 +4,17 @@ import type { InvoiceListParams } from "@/api/invoicesApi";
 import { isConflictError } from "@/lib/apiErrors";
 import type { InvoiceInput, RecordPaymentInput } from "@/types/invoice";
 
+// The invoice and the lists/dashboard it feeds. The ["invoices"] prefix covers the detail query.
+function invalidateInvoiceData(queryClient: QueryClient) {
+  queryClient.invalidateQueries({ queryKey: ["invoices"] });
+  queryClient.invalidateQueries({ queryKey: ["dashboard", "summary"] });
+}
+
 // architecture.md's "Conflict (409) handling": a write that lost to a concurrent change refetches
-// the invoice (and the lists/dashboard it feeds) so the user reviews its current state. The
-// ["invoices"] prefix covers the detail query too. The request itself is never retried.
+// so the user reviews the current state. The request itself is never retried.
 function refetchOnConflict(queryClient: QueryClient) {
   return (error: Error) => {
-    if (isConflictError(error)) {
-      queryClient.invalidateQueries({ queryKey: ["invoices"] });
-      queryClient.invalidateQueries({ queryKey: ["dashboard", "summary"] });
-    }
+    if (isConflictError(error)) invalidateInvoiceData(queryClient);
   };
 }
 
@@ -86,7 +88,8 @@ export function useMarkInvoicePaidMutation() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (id: string) => invoicesApi.markPaid(id),
-    onError: refetchOnConflict(queryClient),
+    // Any rejection, not only 409, can mean the balance on screen is stale.
+    onError: () => invalidateInvoiceData(queryClient),
     onSuccess: (_data, id) => {
       queryClient.invalidateQueries({ queryKey: ["invoices"] });
       queryClient.invalidateQueries({ queryKey: ["invoices", id] });
@@ -99,7 +102,7 @@ export function useRecordPaymentMutation(id: string) {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (input: RecordPaymentInput) => invoicesApi.recordPayment(id, input),
-    onError: refetchOnConflict(queryClient),
+    onError: () => invalidateInvoiceData(queryClient),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["invoices"] });
       queryClient.invalidateQueries({ queryKey: ["dashboard", "summary"] });

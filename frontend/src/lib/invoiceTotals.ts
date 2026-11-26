@@ -18,6 +18,12 @@ function toDecimal(value: number): Decimal {
   return scale >= 0 ? { units, scale } : { units: units * 10n ** BigInt(-scale), scale: 0 };
 }
 
+/** Decimal places of a number, counted on its digits rather than with float arithmetic. */
+export function decimalPlaces(value: number): number {
+  // `String(number)` has no trailing zeros, so the scale is the number of decimal places.
+  return toDecimal(value).scale;
+}
+
 /** The product of two decimals in whole cents, midpoints rounded away from zero. */
 function productInCents(a: Decimal, b: Decimal): bigint {
   const units = a.units * b.units;

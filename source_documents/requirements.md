@@ -31,6 +31,26 @@ Eternity Invoicing is a multi-tenant web application that allows businesses to m
 - **Payment** — one entry in an invoice's payment ledger: money the business records as received. `Id, BusinessId, InvoiceId, Amount, PaidAt (date), Method (optional), Reference (optional), IdempotencyKey, RecordedByUserId (nullable), CreatedAt, VoidedAt (nullable), VoidedByUserId (nullable), VoidReason (nullable)`. A payment is never deleted; a mistake is corrected by **voiding** it, which sets the three `Void...` fields and keeps the row. `RecordedByUserId` and `VoidedByUserId` are user identity ids. `RecordedByUserId` is null only for payments created by the migration of invoices that were already `Paid`. See "Partial payments" below.
 - **Notification** — record of an email-based notification sent to a client: an overdue reminder (automatic, via the Kafka pipeline) or an invoice-sent/resent copy (manual, via Send/Resend — see "Invoice email delivery" below). `Id, InvoiceId, NotificationType (OverdueReminder | InvoiceSent), Status (Pending | Sent | Failed), SentAt (nullable), Channel, Message, SourceEventId, AttemptCount, NextAttemptAt (nullable), LockedUntil (nullable)`. The last three drive automatic retry of overdue reminders (see "Overdue reminder delivery and retry" below): `AttemptCount` (default 0) counts the delivery attempts claimed so far, `NextAttemptAt` is the earliest time of the next automatic attempt (null means no automatic attempt will follow), and `LockedUntil` is the expiry of the current claim on the row (the **lease**). `InvoiceSent` rows are never retried automatically. `SourceEventId` (unique) ties the notification back to what triggered it: the Kafka event's `eventId` for an `OverdueReminder`, or a freshly generated `Guid` per attempt for an `InvoiceSent` row (Send and Resend each generate their own `SourceEventId` — there is no Kafka event on this path). The row is inserted as `Pending` *before* the send is attempted, not after, in both cases — so a crash between sending and recording never silently loses the fact that an attempt was made. For an `OverdueReminder`, a repeated attempt after such a crash is protected against a duplicate email by the provider idempotency key (see "Overdue reminder delivery and retry" below). See `architecture.md`'s overdue-notification pipeline and "Invoice send/resend email delivery" sections for the full sequences.
 
+### Invoice amounts and precision
+
+Line item quantities, unit prices and the tax rate are limited to the precision the system stores, so that the totals computed from a request are the totals computed from the stored invoice. The tax rate is entered as a percentage in the UI and exchanged and stored as a fraction (7.125% is `0.07125`). See `architecture.md`'s "Input precision and totals".
+
+Decimal places are counted on the numeric value, so trailing zeros do not count (`1.500` has one decimal place).
+
+- The system shall accept a line item `quantity` and `unitPrice` with at most 2 decimal places.
+- If a create or update request has a line item `quantity` or `unitPrice` with more than 2 decimal places, then the system shall reject the request with `400` and a validation error naming that field, and shall save nothing.
+- The system shall accept a tax rate with at most 4 decimal places as a percentage, which is at most 6 decimal places as the fraction in `taxRate`.
+- If a create or update request has a `taxRate` with more than 6 decimal places, then the system shall reject the request with `400` and a validation error naming that field, and shall save nothing.
+- The system shall store an accepted quantity, unit price and tax rate without rounding (for example, 7.125% and 14.975%).
+- If a quantity or unit price in the invoice form has more than 2 decimal places, or the tax rate has more than 4, then the system shall show an error on that field and shall not submit the form.
+- When the invoice form submits a tax rate, the system shall send the exact fraction for the entered percentage, with no binary floating-point residue.
+- When the edit form loads an invoice, and when the invoice detail page or the invoice PDF shows the tax rate, the system shall show the stored rate without rounding it.
+- While the invoice form holds valid values, the system shall preview the same line totals, subtotal, tax amount and total that the server computes for those values.
+- When an invoice is saved again with unchanged line items and tax rate that were accepted under these rules, the system shall produce the same line totals, subtotal, tax amount and total as before.
+- When the system is upgraded to these rules, the system shall not change or recalculate any existing invoice or line item value.
+
+**Known limit:** an invoice saved before these rules may have totals computed from values with more precision than was stored. Its totals stay as they are, but saving such a `Draft` again recalculates them from the stored values and may change them.
+
 ### Status workflow
 Statuses are `Draft`, `Unpaid`, `PartiallyPaid`, `Overdue`, `Paid` and `Cancelled`.
 
@@ -115,6 +135,9 @@ Voiding is also how a wrongly `Paid` invoice is reverted.
 - The UI shall offer "Void", requiring a reason, only to the Owner and only while the invoice is not archived.
 - While an invoice is archived, the UI shall hide "Record payment", "Mark paid" and "Void".
 - While an invoice's `amountPaid` is greater than zero, the UI shall hide "Cancel".
+- When the API rejects a record-payment or mark-paid request with an error response (including `400` and `409`), the UI shall show the returned message and refetch the invoice, so that no dialog or page keeps showing a stale balance.
+- When the API rejects a record-payment or mark-paid request with `400`, the UI shall keep the dialog open.
+- While the "Record payment" dialog is open after a rejection with `400`, the UI shall show the refetched balance due, validate the amount against it and keep the typed values.
 - The dashboard's outstanding total shall be the sum of the balance due over `Unpaid`, `PartiallyPaid` and `Overdue` invoices that are not archived, and its counts by status shall include `PartiallyPaid`.
 - While an invoice's `AmountPaid` is greater than zero, the invoice PDF and the invoice email (Send/Resend) shall show the amount paid and the balance due.
 
@@ -135,6 +158,19 @@ Two writers (two users, or a user and the overdue background job) can read the s
 - When the overdue background job's save conflicts, the system shall re-read the eligible invoices and retry the batch with their fresh state, up to a bounded number of retries.
 - If every retry conflicts, then the system shall leave the remaining work to the next scheduled pass.
 - When the frontend receives `409` from an invoice action or edit, the system shall show the returned message and refetch the invoice.
+
+**Edit form after a conflict**
+
+These rules apply when saving the edit form returns `409` and the refetched invoice is still `Draft`. Overwriting is then an explicit choice by the user, never the result of simply saving again.
+
+- When saving the edit form returns `409`, the system shall keep the typed values and shall show the returned message with two choices: "Reload current invoice" and "Keep my changes".
+- While neither choice has been made, the system shall disable Save and shall not submit the form by any other means (for example, the Enter key).
+- When the user chooses "Reload current invoice", the system shall discard the typed values, load the current server values into the form, dismiss the warning and enable Save.
+- If the current invoice cannot be loaded after the user chooses "Reload current invoice", then the system shall keep the typed values and the warning.
+- When the user chooses "Keep my changes", the system shall keep the typed values, dismiss the warning and enable Save.
+- When the user saves after choosing "Keep my changes", the system shall replace the invoice's editable content with the form's values, overwriting the other change.
+- If a later save returns `409`, then the system shall show the warning and both choices again.
+- If the refetched invoice is no longer `Draft`, then the system shall show that the changes were not saved and that the invoice can no longer be edited, and shall offer neither choice.
 
 ### Permissions
 Role is now a property of a `UserBusinessMembership`, not of a person's identity — the same identity can be Owner of one business and Staff of another, each independently.

@@ -27,7 +27,7 @@ public class InvoiceConfiguration : IEntityTypeConfiguration<Invoice>
             .HasMaxLength(20);
 
         builder.Property(i => i.Subtotal).HasColumnType("numeric(18,2)");
-        builder.Property(i => i.TaxRate).HasColumnType("numeric(5,4)");
+        builder.Property(i => i.TaxRate).HasColumnType("numeric(7,6)");
         builder.Property(i => i.TaxAmount).HasColumnType("numeric(18,2)");
         builder.Property(i => i.Total).HasColumnType("numeric(18,2)");
         builder.Property(i => i.AmountPaid).HasColumnType("numeric(18,2)").HasDefaultValue(0m);

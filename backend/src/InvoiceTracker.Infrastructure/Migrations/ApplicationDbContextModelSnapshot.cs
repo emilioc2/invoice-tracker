@@ -170,7 +170,7 @@ namespace InvoiceTracker.Infrastructure.Migrations
                         .HasColumnType("numeric(18,2)");
 
                     b.Property<decimal>("TaxRate")
-                        .HasColumnType("numeric(5,4)");
+                        .HasColumnType("numeric(7,6)");
 
                     b.Property<decimal>("Total")
                         .HasColumnType("numeric(18,2)");

@@ -41,6 +41,31 @@ public static class RuleBuilderExtensions
     }
 
     /// <summary>
+    /// Rejects values with more decimal places than the column stores, which would otherwise be
+    /// rounded on save and change the totals on the next recalculation. Counted on the numeric
+    /// value, so trailing zeros do not count.
+    /// </summary>
+    public static IRuleBuilderOptions<T, decimal> MaxDecimalPlaces<T>(
+        this IRuleBuilder<T, decimal> ruleBuilder, int places)
+    {
+        return ruleBuilder
+            .Must(value => value == Math.Round(value, places))
+            .WithMessage($"{{PropertyName}} must have at most {places} decimal places.");
+    }
+
+    /// <summary>
+    /// Tax rate rules shared by <c>CreateInvoiceCommandValidator</c> and
+    /// <c>UpdateInvoiceCommandValidator</c>: a fraction (not a percentage) from 0 to 1, e.g. 0.08
+    /// for 8%, with at most 6 decimal places (4 as a percentage).
+    /// </summary>
+    public static IRuleBuilderOptions<T, decimal> TaxRateRules<T>(this IRuleBuilder<T, decimal> ruleBuilder)
+    {
+        return ruleBuilder
+            .InclusiveBetween(0m, 1m)
+            .MaxDecimalPlaces(6);
+    }
+
+    /// <summary>
     /// Pagination bounds shared by every list query validator: <c>PageNumber</c> must be at
     /// least 1, and <c>PageSize</c> must be between 1 and 100 (inclusive).
     /// </summary>

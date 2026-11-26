@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import { Alert, AlertDescription } from "@/components/ui/alert";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -19,6 +20,8 @@ interface ConfirmDialogProps {
   cancelLabel?: string;
   onConfirm: () => void;
   isConfirming?: boolean;
+  /** A failed attempt's message, for dialogs that stay open after it. */
+  error?: string | null;
 }
 
 /** Generic confirm dialog over shadcn's `AlertDialog` — title/description/onConfirm, nothing more. */
@@ -31,6 +34,7 @@ export function ConfirmDialog({
   cancelLabel = "Cancel",
   onConfirm,
   isConfirming = false,
+  error,
 }: ConfirmDialogProps) {
   return (
     <AlertDialog open={open} onOpenChange={onOpenChange}>
@@ -39,6 +43,11 @@ export function ConfirmDialog({
           <AlertDialogTitle>{title}</AlertDialogTitle>
           <AlertDialogDescription>{description}</AlertDialogDescription>
         </AlertDialogHeader>
+        {error && (
+          <Alert variant="destructive">
+            <AlertDescription>{error}</AlertDescription>
+          </Alert>
+        )}
         <AlertDialogFooter>
           <AlertDialogCancel disabled={isConfirming}>{cancelLabel}</AlertDialogCancel>
           <AlertDialogAction

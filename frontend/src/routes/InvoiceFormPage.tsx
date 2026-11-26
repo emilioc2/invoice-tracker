@@ -19,10 +19,11 @@ import { Textarea } from "@/components/ui/textarea";
 import { useBusinessProfileQuery } from "@/hooks/useBusiness";
 import { useClientsQuery } from "@/hooks/useClients";
 import { useCreateInvoiceMutation, useInvoiceQuery, useUpdateInvoiceMutation } from "@/hooks/useInvoices";
-import { applyApiErrorToForm } from "@/lib/apiErrors";
+import { applyApiErrorToForm, extractErrorTitle, isConflictError } from "@/lib/apiErrors";
+import { fractionToPercent, percentToFraction } from "@/lib/taxRate";
 import { dateOnlyToUtcIso } from "@/lib/utils";
 import { invoiceSchema, type InvoiceFormInput, type InvoiceFormValues } from "@/schemas/invoiceSchema";
-import type { InvoiceInput } from "@/types/invoice";
+import type { Invoice, InvoiceInput } from "@/types/invoice";
 
 // Maps the backend CreateInvoiceCommandValidator/UpdateInvoiceCommandValidator's PascalCase
 // property names to this form's fields — both validators use identical property names. The
@@ -61,14 +62,39 @@ const EMPTY_DEFAULTS: InvoiceFormInput = {
   lineItems: [{ description: "", quantity: 1, unitPrice: 0 }],
 };
 
+function toFormValues(invoice: Invoice): InvoiceFormInput {
+  return {
+    clientId: invoice.clientId,
+    dueDate: invoice.dueDate.slice(0, 10),
+    taxRatePercent: fractionToPercent(invoice.taxRate),
+    notes: invoice.notes ?? "",
+    // Edit mode pre-fills from the invoice's own current value, never the business default —
+    // see the create-mode pre-fill effect below for that case.
+    paymentDetails: invoice.paymentDetails ?? "",
+    lineItems: invoice.lineItems.map((item) => ({
+      description: item.description,
+      quantity: item.quantity,
+      unitPrice: item.unitPrice,
+    })),
+  };
+}
+
 export function InvoiceFormPage() {
   const { invoiceId } = useParams<{ invoiceId: string }>();
   const isEditMode = !!invoiceId;
   const navigate = useNavigate();
   const [formError, setFormError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  // Set by a 409 on save: Save stays blocked until the user chooses to reload or keep their changes.
+  const [hasConflict, setHasConflict] = useState(false);
+  const [isReloading, setIsReloading] = useState(false);
 
-  const { data: invoice, isLoading: isInvoiceLoading, error: invoiceError } = useInvoiceQuery(invoiceId);
+  const {
+    data: invoice,
+    isLoading: isInvoiceLoading,
+    error: invoiceError,
+    refetch: refetchInvoice,
+  } = useInvoiceQuery(invoiceId);
   const {
     data: clients,
     isError: isClientsError,
@@ -94,21 +120,7 @@ export function InvoiceFormPage() {
   // something or tried to save, a refetched invoice (e.g. after a 409) must not overwrite the form.
   useEffect(() => {
     if (isEditMode && invoice && !isDirty && !hasAttemptedSave) {
-      form.reset({
-        clientId: invoice.clientId,
-        dueDate: invoice.dueDate.slice(0, 10),
-        // Rounded to avoid floating-point noise (e.g. 0.29 * 100 === 28.999999999999996).
-        taxRatePercent: Math.round(invoice.taxRate * 10000) / 100,
-        notes: invoice.notes ?? "",
-        // Edit mode pre-fills from the invoice's own current value, never the business default —
-        // see the create-mode pre-fill effect below for that case.
-        paymentDetails: invoice.paymentDetails ?? "",
-        lineItems: invoice.lineItems.map((item) => ({
-          description: item.description,
-          quantity: item.quantity,
-          unitPrice: item.unitPrice,
-        })),
-      });
+      form.reset(toFormValues(invoice));
     }
   }, [isEditMode, invoice, isDirty, hasAttemptedSave, form]);
 
@@ -128,7 +140,8 @@ export function InvoiceFormPage() {
     return <p className="text-sm text-muted-foreground">Loading…</p>;
   }
 
-  if (isEditMode && invoiceError instanceof ApiError && invoiceError.status === 404) {
+  // Not during a conflict: a failed reload must leave the form and the warning as they are.
+  if (isEditMode && !hasConflict && invoiceError instanceof ApiError && invoiceError.status === 404) {
     return (
       <div className="space-y-2">
         <h1 className="text-2xl font-semibold">Invoice not found</h1>
@@ -180,7 +193,25 @@ export function InvoiceFormPage() {
     );
   }
 
+  const clearConflict = () => {
+    setHasConflict(false);
+    setFormError(null);
+  };
+
+  const handleReload = async () => {
+    setIsReloading(true);
+    const { data, isError } = await refetchInvoice();
+    setIsReloading(false);
+    // On failure the typed values and the warning stay. A non-Draft result keeps the message for
+    // the read-only notice's "Your changes were not saved".
+    if (isError || !data || data.status !== "Draft") return;
+    form.reset(toFormValues(data));
+    clearConflict();
+  };
+
   const handleSubmit = async (values: InvoiceFormValues) => {
+    // The disabled Save button doesn't cover every way of submitting a form.
+    if (hasConflict) return;
     setHasAttemptedSave(true);
     setFormError(null);
     setIsSubmitting(true);
@@ -190,7 +221,7 @@ export function InvoiceFormPage() {
         // See `dateOnlyToUtcIso`'s doc comment: a bare date-only string 500s against the
         // backend's `timestamp with time zone` columns, so this always sends a full UTC instant.
         dueDate: dateOnlyToUtcIso(values.dueDate),
-        taxRate: values.taxRatePercent / 100,
+        taxRate: percentToFraction(values.taxRatePercent),
         notes: values.notes,
         paymentDetails: values.paymentDetails,
         lineItems: values.lineItems.map((item) => ({
@@ -208,7 +239,12 @@ export function InvoiceFormPage() {
         navigate(`/invoices/${result.id}`);
       }
     } catch (error) {
-      setFormError(applyApiErrorToForm(error, form, buildFieldMap(values.lineItems.length)));
+      if (isEditMode && isConflictError(error)) {
+        setHasConflict(true);
+        setFormError(extractErrorTitle(error));
+      } else {
+        setFormError(applyApiErrorToForm(error, form, buildFieldMap(values.lineItems.length)));
+      }
     } finally {
       setIsSubmitting(false);
     }
@@ -222,7 +258,31 @@ export function InvoiceFormPage() {
         {formError && (
           <Alert variant="destructive">
             <AlertTitle>Unable to save invoice</AlertTitle>
-            <AlertDescription>{formError}</AlertDescription>
+            <AlertDescription>
+              {formError}
+              {hasConflict && (
+                <div className="mt-3 flex flex-wrap gap-3 md:gap-2">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    className="h-11 md:h-8"
+                    onClick={handleReload}
+                    disabled={isReloading}
+                  >
+                    {isReloading ? "Reloading…" : "Reload current invoice"}
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    className="h-11 md:h-8"
+                    onClick={clearConflict}
+                    disabled={isReloading}
+                  >
+                    Keep my changes
+                  </Button>
+                </div>
+              )}
+            </AlertDescription>
           </Alert>
         )}
 
@@ -364,7 +424,7 @@ export function InvoiceFormPage() {
           >
             Cancel
           </Button>
-          <Button type="submit" className="h-11 md:h-8" disabled={isSubmitting}>
+          <Button type="submit" className="h-11 md:h-8" disabled={isSubmitting || hasConflict}>
             {isSubmitting ? "Saving…" : isEditMode ? "Save changes" : "Create invoice"}
           </Button>
         </div>

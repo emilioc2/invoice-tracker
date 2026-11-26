@@ -23,6 +23,7 @@ import {
   useVoidPaymentMutation,
 } from "@/hooks/useInvoices";
 import { extractErrorTitle, isConflictError } from "@/lib/apiErrors";
+import { fractionToPercent } from "@/lib/taxRate";
 import { formatCurrency } from "@/lib/utils";
 import type { EmailDeliveryResult, Payment, RecordPaymentInput } from "@/types/invoice";
 
@@ -162,6 +163,9 @@ export function InvoiceDetailPage() {
     }
   };
 
+  // A rejected "Mark paid" confirmation stays open (except on 409), so it shows the message itself.
+  const confirmError = pendingAction === "markPaid" ? actionError : null;
+
   const openAction = (action: Exclude<PendingAction, null>) => {
     setActionError(null);
     setEmailInfoMessage(null);
@@ -266,7 +270,7 @@ export function InvoiceDetailPage() {
         </div>
       </div>
 
-      {actionError && (
+      {actionError && !confirmError && (
         <Alert variant="destructive">
           <AlertTitle>Action failed</AlertTitle>
           <AlertDescription>{actionError}</AlertDescription>
@@ -342,7 +346,7 @@ export function InvoiceDetailPage() {
             <span>{formatCurrency(invoice.subtotal)}</span>
           </div>
           <div className="flex w-48 justify-between">
-            <span className="text-muted-foreground">Tax ({(invoice.taxRate * 100).toFixed(2)}%)</span>
+            <span className="text-muted-foreground">Tax ({fractionToPercent(invoice.taxRate)}%)</span>
             <span>{formatCurrency(invoice.taxAmount)}</span>
           </div>
           <div className="flex w-48 justify-between font-medium">
@@ -397,6 +401,7 @@ export function InvoiceDetailPage() {
         description={pendingAction ? ACTION_CONFIG[pendingAction].description : ""}
         confirmLabel={pendingAction ? ACTION_CONFIG[pendingAction].confirmLabel : "Confirm"}
         isConfirming={isConfirming}
+        error={confirmError}
         onConfirm={runAction}
       />
 

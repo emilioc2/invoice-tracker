@@ -6,7 +6,7 @@ import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AuthProvider } from "@/context/AuthContext";
 import { InvoiceDetailPage } from "@/routes/InvoiceDetailPage";
-import { todayLocalDateOnly } from "@/lib/utils";
+import { formatCurrency, todayLocalDateOnly } from "@/lib/utils";
 import { server } from "@/test/server";
 import { createTestQueryClient, seedAuthenticatedSession } from "@/test/test-utils";
 import type { Invoice, Payment } from "@/types/invoice";
@@ -503,6 +503,106 @@ describe("InvoiceDetailPage — Record payment dialog", () => {
     expect(await screen.findByText(CONFLICT_TITLE)).toBeInTheDocument();
     expect(await screen.findByText("Paid")).toBeInTheDocument();
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+});
+
+describe("InvoiceDetailPage — 400 from a payment action", () => {
+  beforeEach(() => {
+    seedAuthenticatedSession();
+  });
+
+  const title = "Amount can't exceed the balance due.";
+  // Testing Library collapses the formatter's non-breaking spaces in the DOM text, not in matchers.
+  const money = (amount: number) => formatCurrency(amount).replace(/\s/g, " ");
+
+  it("keeps the record dialog open with the same key and uses the new balance", async () => {
+    let invoice = buildPartlyPaid();
+    const bodies: Array<Record<string, unknown>> = [];
+    renderDetailPage(invoice);
+    server.use(
+      http.get("*/api/invoices/:id", () => HttpResponse.json(invoice)),
+      http.post("*/api/invoices/:id/payments", async ({ request }) => {
+        bodies.push((await request.json()) as Record<string, unknown>);
+        if (bodies.length > 1) return HttpResponse.json(invoice);
+        invoice = buildPartlyPaid({ amountPaid: 75, balanceDue: 25 });
+        return HttpResponse.json({ title }, { status: 400 });
+      }),
+    );
+
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: "Record payment" }));
+    const dialog = within(screen.getByRole("dialog"));
+    const amount = dialog.getByLabelText("Amount");
+    const submit = () => user.click(dialog.getByRole("button", { name: "Record payment" }));
+    await user.type(amount, "50");
+    await submit();
+
+    expect(await dialog.findByText(title)).toBeInTheDocument();
+    expect(await dialog.findByText(`Balance due: ${money(25)}`)).toBeInTheDocument();
+    expect(amount).toHaveValue(50);
+
+    await submit();
+    expect(await dialog.findByText(`Amount can't exceed the balance due of ${money(25)}.`)).toBeInTheDocument();
+    expect(bodies).toHaveLength(1);
+
+    await user.clear(amount);
+    await user.type(amount, "25");
+    await submit();
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(bodies[1].idempotencyKey).toBe(bodies[0].idempotencyKey);
+  });
+
+  it("keeps the record dialog open when the invoice can no longer take a payment", async () => {
+    let invoice = buildPartlyPaid();
+    renderDetailPage(invoice);
+    server.use(
+      http.get("*/api/invoices/:id", () => HttpResponse.json(invoice)),
+      http.post("*/api/invoices/:id/payments", () => {
+        invoice = buildInvoice({ status: "Paid", amountPaid: 100, balanceDue: 0 });
+        return HttpResponse.json({ title }, { status: 400 });
+      }),
+    );
+
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: "Record payment" }));
+    const dialog = within(screen.getByRole("dialog"));
+    await user.type(dialog.getByLabelText("Amount"), "10");
+    await user.click(dialog.getByRole("button", { name: "Record payment" }));
+
+    expect(await dialog.findByText(`Balance due: ${money(0)}`)).toBeInTheDocument();
+    expect(dialog.getByText(title)).toBeInTheDocument();
+  });
+
+  it("keeps the Mark paid confirmation open, shows the message and refetches", async () => {
+    let invoice = buildPartlyPaid();
+    renderDetailPage(invoice);
+    server.use(
+      http.get("*/api/invoices/:id", () => HttpResponse.json(invoice)),
+      http.post("*/api/invoices/:id/mark-paid", () => {
+        invoice = buildPartlyPaid({ amountPaid: 75, balanceDue: 25 });
+        return HttpResponse.json({ title }, { status: 400 });
+      }),
+    );
+
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: "Mark paid" }));
+    const dialog = within(screen.getByRole("alertdialog"));
+    await user.click(dialog.getByRole("button", { name: "Mark paid" }));
+
+    expect(await dialog.findByText(title)).toBeInTheDocument();
+    expect(await screen.findByText(money(25))).toBeInTheDocument();
+    expect(screen.getByRole("alertdialog")).toBeInTheDocument();
+
+    // The message stays on the page once the confirmation is dismissed.
+    await user.click(dialog.getByRole("button", { name: "Cancel" }));
+    expect(screen.getByText("Action failed")).toBeInTheDocument();
+    expect(screen.getByText(title)).toBeInTheDocument();
+  });
+
+  it("shows the invoice's tax rate with up to 4 decimals", async () => {
+    renderDetailPage(buildInvoice({ taxRate: 0.07125 }));
+
+    expect(await screen.findByText("Tax (7.125%)")).toBeInTheDocument();
   });
 });
 

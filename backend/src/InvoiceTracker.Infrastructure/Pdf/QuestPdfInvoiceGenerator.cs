@@ -59,6 +59,13 @@ public class QuestPdfInvoiceGenerator : IPdfGenerator
     public static string StatusLabel(InvoiceStatus status) =>
         status == InvoiceStatus.PartiallyPaid ? "Partially paid" : status.ToString();
 
+    /// <summary>
+    /// The tax row's label. TaxRate is stored as a 0-1 fraction (e.g. 0.085 for 8.5%), so it is
+    /// scaled by 100 for display.
+    /// </summary>
+    public static string TaxLabel(decimal taxRate) =>
+        $"Tax ({(taxRate * 100).ToString("0.####", CultureInfo.InvariantCulture)}%)";
+
     private static void ComposeHeader(IContainer container, Invoice invoice, Client client, Business business)
     {
         container.Column(column =>
@@ -128,10 +135,7 @@ public class QuestPdfInvoiceGenerator : IPdfGenerator
 
                 summaryColumn.Item().Row(row =>
                 {
-                    // TaxRate is stored as a 0-1 fraction (e.g. 0.085 for 8.5%), per
-                    // CreateInvoiceCommandValidator's "must be between 0 and 1" rule — scale by
-                    // 100 for display.
-                    row.RelativeItem().Text($"Tax ({(invoice.TaxRate * 100).ToString("0.##", CultureInfo.InvariantCulture)}%)");
+                    row.RelativeItem().Text(TaxLabel(invoice.TaxRate));
                     row.ConstantItem(100).AlignRight().Text(CurrencyFormatter.Format(invoice.TaxAmount));
                 });
 

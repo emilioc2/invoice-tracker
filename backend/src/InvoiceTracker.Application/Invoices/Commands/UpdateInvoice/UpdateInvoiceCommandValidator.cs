@@ -1,4 +1,5 @@
 using FluentValidation;
+using InvoiceTracker.Application.Common.Validation;
 using InvoiceTracker.Application.Invoices.Commands.CreateInvoice;
 
 namespace InvoiceTracker.Application.Invoices.Commands.UpdateInvoice;
@@ -17,7 +18,7 @@ public class UpdateInvoiceCommandValidator : AbstractValidator<UpdateInvoiceComm
             .NotEmpty();
 
         RuleFor(x => x.TaxRate)
-            .InclusiveBetween(0m, 1m);
+            .TaxRateRules();
 
         RuleFor(x => x.Notes)
             .MaximumLength(2000);

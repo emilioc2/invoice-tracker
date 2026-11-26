@@ -112,4 +112,70 @@ public class UpdateInvoiceCommandValidatorTests
         var result = _validator.TestValidate(command);
         result.ShouldHaveValidationErrorFor("LineItems[0].Description");
     }
+
+    // Strings, so each case keeps the exact decimal (and its trailing zeros).
+    private static decimal Dec(string value) => decimal.Parse(value, System.Globalization.CultureInfo.InvariantCulture);
+
+    [Theory]
+    [InlineData("2")]
+    [InlineData("0.01")]
+    [InlineData("1.25")]
+    [InlineData("1.500")]
+    [InlineData("1234567.8900000")]
+    public void QuantityAndUnitPriceWithAtMostTwoDecimals_AreAccepted(string value)
+    {
+        var command = MakeValidCommand() with
+        {
+            LineItems = new List<InvoiceLineItemRequest> { new("Widget", Dec(value), Dec(value)) }
+        };
+        var result = _validator.TestValidate(command);
+        result.ShouldNotHaveAnyValidationErrors();
+    }
+
+    [Theory]
+    [InlineData("0.001")]
+    [InlineData("0.335")]
+    [InlineData("1.005")]
+    [InlineData("10.0000001")]
+    public void QuantityAndUnitPriceWithMoreThanTwoDecimals_AreRejected_NamingEachField(string value)
+    {
+        var command = MakeValidCommand() with
+        {
+            LineItems = new List<InvoiceLineItemRequest>
+            {
+                new("Fine", 1m, 1m),
+                new("Widget", Dec(value), Dec(value))
+            }
+        };
+        var result = _validator.TestValidate(command);
+        result.ShouldHaveValidationErrorFor("LineItems[1].Quantity");
+        result.ShouldHaveValidationErrorFor("LineItems[1].UnitPrice");
+        result.ShouldNotHaveValidationErrorFor("LineItems[0].Quantity");
+        result.ShouldNotHaveValidationErrorFor("LineItems[0].UnitPrice");
+    }
+
+    [Theory]
+    [InlineData("0.07125")]
+    [InlineData("0.14975")]
+    [InlineData("0.123456")]
+    [InlineData("0.000001")]
+    [InlineData("0.07125000")]
+    [InlineData("1.0000000")]
+    public void TaxRateWithAtMostSixDecimals_IsAccepted(string taxRate)
+    {
+        var command = MakeValidCommand() with { TaxRate = Dec(taxRate) };
+        var result = _validator.TestValidate(command);
+        result.ShouldNotHaveValidationErrorFor(x => x.TaxRate);
+    }
+
+    [Theory]
+    [InlineData("0.1234567")]
+    [InlineData("0.0000001")]
+    [InlineData("0.07125000000000001")]
+    public void TaxRateWithMoreThanSixDecimals_IsRejected(string taxRate)
+    {
+        var command = MakeValidCommand() with { TaxRate = Dec(taxRate) };
+        var result = _validator.TestValidate(command);
+        result.ShouldHaveValidationErrorFor(x => x.TaxRate);
+    }
 }

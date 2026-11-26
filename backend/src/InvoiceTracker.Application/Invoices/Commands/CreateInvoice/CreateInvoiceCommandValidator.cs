@@ -1,4 +1,5 @@
 using FluentValidation;
+using InvoiceTracker.Application.Common.Validation;
 using InvoiceTracker.Application.Invoices.Common;
 
 namespace InvoiceTracker.Application.Invoices.Commands.CreateInvoice;
@@ -13,9 +14,8 @@ public class CreateInvoiceCommandValidator : AbstractValidator<CreateInvoiceComm
         RuleFor(x => x.DueDate)
             .NotEmpty();
 
-        // A rate (0 to 1), not a percentage-as-100 — e.g. 0.08 for 8%.
         RuleFor(x => x.TaxRate)
-            .InclusiveBetween(0m, 1m);
+            .TaxRateRules();
 
         RuleFor(x => x.Notes)
             .MaximumLength(2000);
@@ -40,9 +40,11 @@ public class InvoiceLineItemRequestValidator : AbstractValidator<InvoiceLineItem
             .MaximumLength(500);
 
         RuleFor(x => x.Quantity)
-            .GreaterThan(0m);
+            .GreaterThan(0m)
+            .MaxDecimalPlaces(2);
 
         RuleFor(x => x.UnitPrice)
-            .GreaterThanOrEqualTo(0m);
+            .GreaterThanOrEqualTo(0m)
+            .MaxDecimalPlaces(2);
     }
 }

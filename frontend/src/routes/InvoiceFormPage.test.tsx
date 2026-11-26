@@ -5,6 +5,7 @@ import { http, HttpResponse } from "msw";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { beforeEach, describe, expect, it } from "vitest";
 import { AuthProvider } from "@/context/AuthContext";
+import { formatCurrency } from "@/lib/utils";
 import { InvoiceFormPage } from "@/routes/InvoiceFormPage";
 import { server } from "@/test/server";
 import { createTestQueryClient, seedAuthenticatedSession } from "@/test/test-utils";
@@ -279,6 +280,86 @@ describe("InvoiceFormPage — payment details field", () => {
   });
 });
 
+// Testing Library collapses the formatter's non-breaking spaces in the DOM text, not in matchers.
+const money = (amount: number) => formatCurrency(amount).replace(/\s/g, " ");
+
+describe("InvoiceFormPage — input precision", () => {
+  beforeEach(() => {
+    seedAuthenticatedSession();
+    server.use(http.get("*/api/clients", () => HttpResponse.json(CLIENTS_RESPONSE)));
+    server.use(http.get("*/api/business", () => HttpResponse.json(BUSINESS_PROFILE)));
+  });
+
+  async function fillForm(quantity: string, unitPrice: string, taxRate: string) {
+    const bodies: Array<Record<string, unknown>> = [];
+    server.use(
+      http.post("*/api/invoices", async ({ request }) => {
+        bodies.push((await request.json()) as Record<string, unknown>);
+        return HttpResponse.json(CREATED_INVOICE, { status: 201 });
+      }),
+    );
+    const user = userEvent.setup();
+    renderInvoiceFormPage();
+    await selectClient(user);
+    fireEvent.change(screen.getByLabelText(/due date/i), { target: { value: "2026-02-01" } });
+    await user.type(screen.getByLabelText(/description/i), "Consulting services");
+    fireEvent.change(screen.getByLabelText(/quantity/i), { target: { value: quantity } });
+    fireEvent.change(screen.getByLabelText(/unit price/i), { target: { value: unitPrice } });
+    fireEvent.change(screen.getByLabelText(/tax rate/i), { target: { value: taxRate } });
+    const submit = () => user.click(screen.getByRole("button", { name: /create invoice/i }));
+    return { bodies, submit };
+  }
+
+  it.each([
+    ["1.005", "10", "0", "Quantity can have at most 2 decimal places."],
+    ["1", "10.001", "0", "Unit price can have at most 2 decimal places."],
+    ["1", "10", "7.12345", "Tax rate can have at most 4 decimal places."],
+  ])("blocks quantity %s, unit price %s, tax %s%%", async (quantity, unitPrice, tax, message) => {
+    const { bodies, submit } = await fillForm(quantity, unitPrice, tax);
+    await submit();
+
+    expect(await screen.findByText(message)).toBeInTheDocument();
+    expect(bodies).toHaveLength(0);
+  });
+
+  // Expected totals are the server's: each amount rounded to 2 decimals, away from zero.
+  // 1.5 x 666.67 = 1000.005, so the subtotal is 1000.01.
+  it.each([
+    ["7.125", 0.07125, 71.25, 1071.26],
+    ["14.975", 0.14975, 149.75, 1149.76],
+  ])("previews and submits %s%% exactly", async (percent, fraction, tax, total) => {
+    const { bodies, submit } = await fillForm("1.500", "666.67", percent);
+
+    expect(screen.getByText(money(tax))).toBeInTheDocument();
+    expect(screen.getByText(money(total))).toBeInTheDocument();
+
+    await submit();
+    await waitFor(() => expect(bodies).toHaveLength(1));
+    expect(bodies[0].taxRate).toBe(fraction);
+  });
+
+  it.each([
+    [0.07125, "7.125"],
+    [0.14975, "14.975"],
+  ])("pre-fills a stored rate of %s as %s and saves it unchanged", async (fraction, percent) => {
+    let body: Record<string, unknown> = {};
+    server.use(
+      http.get("*/api/invoices/:id", () => HttpResponse.json({ ...CREATED_INVOICE, taxRate: fraction })),
+      http.put("*/api/invoices/:id", async ({ request }) => {
+        body = (await request.json()) as Record<string, unknown>;
+        return HttpResponse.json(CREATED_INVOICE);
+      }),
+    );
+
+    const user = userEvent.setup();
+    renderInvoiceFormPage("/invoices/invoice-123/edit");
+    expect(await screen.findByDisplayValue(percent)).toBe(screen.getByLabelText(/tax rate/i));
+    await user.click(screen.getByRole("button", { name: /save changes/i }));
+
+    await waitFor(() => expect(body.taxRate).toBe(fraction));
+  });
+});
+
 describe("InvoiceFormPage — 409 conflict on save", () => {
   const title = "This invoice was changed. Review it and try again.";
   const draft: Invoice = { ...CREATED_INVOICE, notes: "Original notes" };
@@ -291,14 +372,21 @@ describe("InvoiceFormPage — 409 conflict on save", () => {
   /** Saves an edit that conflicts; `afterConflict` is what the refetch then returns. */
   async function saveIntoConflict(afterConflict: Invoice) {
     let current = draft;
+    let failReload = false;
+    const bodies: Array<Record<string, unknown>> = [];
     const calls = { get: 0, put: 0 };
     server.use(
       http.get("*/api/invoices/:id", () => {
         calls.get += 1;
-        return HttpResponse.json(current);
+        return failReload
+          ? HttpResponse.json({ title: "Server unavailable." }, { status: 500 })
+          : HttpResponse.json(current);
       }),
-      http.put("*/api/invoices/:id", () => {
+      // Only the first save conflicts.
+      http.put("*/api/invoices/:id", async ({ request }) => {
         calls.put += 1;
+        bodies.push((await request.json()) as Record<string, unknown>);
+        if (calls.put > 1) return HttpResponse.json(current);
         current = afterConflict;
         return HttpResponse.json({ title }, { status: 409 });
       }),
@@ -312,21 +400,84 @@ describe("InvoiceFormPage — 409 conflict on save", () => {
     await user.click(screen.getByRole("button", { name: /save changes/i }));
     expect(await screen.findByText(title)).toBeInTheDocument();
     await waitFor(() => expect(calls.get).toBe(2));
-    return calls;
+    const breakReload = () => {
+      failReload = true;
+    };
+    return { calls, bodies, user, breakReload };
   }
 
+  const theirs: Invoice = {
+    ...draft,
+    notes: "Someone else's notes",
+    dueDate: "2026-03-15T00:00:00Z",
+  };
+  const saveButton = () => screen.getByRole("button", { name: /save changes/i });
+  const reloadButton = () => screen.getByRole("button", { name: "Reload current invoice" });
+  const keepButton = () => screen.getByRole("button", { name: "Keep my changes" });
+
   it("shows the title, refetches, and keeps what the user typed without retrying", async () => {
-    const calls = await saveIntoConflict({
-      ...draft,
-      notes: "Someone else's notes",
-      dueDate: "2026-03-15T00:00:00Z",
-    });
+    const { calls } = await saveIntoConflict(theirs);
 
     // Give the refetched data a chance to render before asserting the form ignored it.
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(screen.getByLabelText(/notes/i)).toHaveValue("My typed notes");
     expect(screen.getByLabelText(/due date/i)).toHaveValue("2026-02-01");
     expect(calls.put).toBe(1);
+  });
+
+  it("blocks saving until a choice is made", async () => {
+    const { calls } = await saveIntoConflict(theirs);
+
+    expect(saveButton()).toBeDisabled();
+    expect(reloadButton()).toBeEnabled();
+    expect(keepButton()).toBeEnabled();
+    // Submitting the form directly, as the Enter key would.
+    fireEvent.submit(saveButton().closest("form") as HTMLFormElement);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(calls.put).toBe(1);
+    expect(screen.getByText(title)).toBeInTheDocument();
+  });
+
+  it("loads the server values on Reload current invoice", async () => {
+    const { calls, bodies, user } = await saveIntoConflict(theirs);
+    await user.click(reloadButton());
+
+    expect(await screen.findByDisplayValue("Someone else's notes")).toBeInTheDocument();
+    expect(screen.getByLabelText(/due date/i)).toHaveValue("2026-03-15");
+    expect(screen.queryByText(title)).not.toBeInTheDocument();
+    expect(calls.get).toBe(3);
+
+    await user.click(saveButton());
+    await waitFor(() => expect(bodies).toHaveLength(2));
+    expect(bodies[1].notes).toBe("Someone else's notes");
+  });
+
+  it("keeps the typed values and the warning when the reload fails", async () => {
+    const { calls, user, breakReload } = await saveIntoConflict(theirs);
+    breakReload();
+    await user.click(reloadButton());
+
+    await waitFor(() => expect(calls.get).toBe(3));
+    await waitFor(() => expect(reloadButton()).toBeEnabled());
+    expect(screen.getByLabelText(/notes/i)).toHaveValue("My typed notes");
+    expect(screen.getByText(title)).toBeInTheDocument();
+    expect(saveButton()).toBeDisabled();
+  });
+
+  it("keeps the typed values on Keep my changes and sends them on the next save", async () => {
+    const { bodies, user } = await saveIntoConflict(theirs);
+    await user.click(keepButton());
+
+    expect(screen.queryByText(title)).not.toBeInTheDocument();
+    expect(screen.getByLabelText(/notes/i)).toHaveValue("My typed notes");
+    expect(bodies).toHaveLength(1);
+
+    await user.click(saveButton());
+    expect(await screen.findByText("Invoice detail page")).toBeInTheDocument();
+    expect(bodies[1]).toMatchObject({
+      notes: "My typed notes",
+      dueDate: "2026-02-01T00:00:00.000Z",
+    });
   });
 
   it("says the changes were not saved when the invoice is no longer Draft", async () => {
@@ -336,5 +487,6 @@ describe("InvoiceFormPage — 409 conflict on save", () => {
     expect(screen.getByText("Your changes were not saved")).toBeInTheDocument();
     expect(screen.getByText(title)).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /save changes/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /reload|keep my changes/i })).not.toBeInTheDocument();
   });
 });

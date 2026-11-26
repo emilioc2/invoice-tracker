@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { calculateInvoiceTotals } from "@/lib/invoiceTotals";
+import { calculateInvoiceTotals, decimalPlaces } from "@/lib/invoiceTotals";
+import { fractionToPercent, percentToFraction } from "@/lib/taxRate";
 
 describe("calculateInvoiceTotals", () => {
   it("rounds midpoints away from zero, including ones float math gets wrong", () => {
@@ -16,5 +17,22 @@ describe("calculateInvoiceTotals", () => {
   it("rounds the tax and adds it to the subtotal", () => {
     const totals = calculateInvoiceTotals([{ quantity: 1, unitPrice: 0.1 }], 0.15);
     expect(totals).toMatchObject({ subtotal: 0.1, taxAmount: 0.02, total: 0.12 });
+  });
+});
+
+describe("input precision", () => {
+  it("counts decimal places on the value, including exponent notation", () => {
+    expect([1.5, 100, 0.29, 1.005, 1e-7, 1e21].map(decimalPlaces)).toEqual([1, 0, 2, 3, 7, 0]);
+  });
+
+  it("converts every 4-decimal percentage to its exact fraction and back", () => {
+    // 0% to 100% in steps of 0.0001; collected so a failure names the values.
+    const wrong: number[] = [];
+    for (let step = 0; step <= 1_000_000; step += 1) {
+      const percent = step / 10000;
+      const fraction = percentToFraction(percent);
+      if (fraction !== step / 1000000 || fractionToPercent(fraction) !== percent) wrong.push(percent);
+    }
+    expect(wrong.slice(0, 5)).toEqual([]);
   });
 });

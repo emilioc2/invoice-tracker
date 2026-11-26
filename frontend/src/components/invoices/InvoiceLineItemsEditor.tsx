@@ -10,6 +10,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { calculateInvoiceTotals } from "@/lib/invoiceTotals";
+import { percentToFraction } from "@/lib/taxRate";
 import { formatCurrency } from "@/lib/utils";
 import type { InvoiceFormInput } from "@/schemas/invoiceSchema";
 
@@ -41,7 +42,7 @@ export function InvoiceLineItemsEditor({ control, register, errors }: InvoiceLin
       unitPrice: Number(item?.unitPrice) || 0,
     })),
     // The same number the form submits as `taxRate`.
-    (Number(taxRatePercent) || 0) / 100,
+    percentToFraction(Number(taxRatePercent) || 0),
   );
 
   const lineItemsError = errors.lineItems;

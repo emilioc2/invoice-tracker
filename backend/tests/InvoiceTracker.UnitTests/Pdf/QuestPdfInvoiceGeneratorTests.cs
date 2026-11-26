@@ -122,6 +122,19 @@ public class QuestPdfInvoiceGeneratorTests
     public void StatusLabel_IsReadable(InvoiceStatus status, string expected) =>
         QuestPdfInvoiceGenerator.StatusLabel(status).Should().Be(expected);
 
+    // Rates as read back from numeric(7,6), which carries trailing zeros.
+    [Theory]
+    [InlineData("0.000000", "Tax (0%)")]
+    [InlineData("0.080000", "Tax (8%)")]
+    [InlineData("0.085000", "Tax (8.5%)")]
+    [InlineData("0.071250", "Tax (7.125%)")]
+    [InlineData("0.149750", "Tax (14.975%)")]
+    [InlineData("0.000001", "Tax (0.0001%)")]
+    [InlineData("1.000000", "Tax (100%)")]
+    public void TaxLabel_ShowsUpToFourDecimals_WithoutTrailingZeros(string taxRate, string expected) =>
+        QuestPdfInvoiceGenerator.TaxLabel(decimal.Parse(taxRate, System.Globalization.CultureInfo.InvariantCulture))
+            .Should().Be(expected);
+
     [Fact]
     public async Task GenerateInvoicePdfAsync_ShowsAmountPaidAndBalanceDue_OnlyWhileSomethingIsPaid()
     {
