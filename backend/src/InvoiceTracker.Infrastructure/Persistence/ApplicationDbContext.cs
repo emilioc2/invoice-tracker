@@ -2,6 +2,7 @@ using InvoiceTracker.Application.Common.Interfaces;
 using InvoiceTracker.Domain.Entities;
 using InvoiceTracker.Domain.Enums;
 using InvoiceTracker.Infrastructure.Identity;
+using Microsoft.AspNetCore.DataProtection.EntityFrameworkCore;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Identity.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore;
@@ -14,7 +15,8 @@ namespace InvoiceTracker.Infrastructure.Persistence;
 /// the <see cref="ApplicationUser"/> credential store, alongside this project's own Domain
 /// entity tables (Businesses, UserBusinessMemberships, Clients, Invoices, ...) configured below.
 /// </summary>
-public class ApplicationDbContext : IdentityDbContext<ApplicationUser, IdentityRole<Guid>, Guid>, IApplicationDbContext
+public class ApplicationDbContext : IdentityDbContext<ApplicationUser, IdentityRole<Guid>, Guid>, IApplicationDbContext,
+    IDataProtectionKeyContext
 {
     public ApplicationDbContext(DbContextOptions<ApplicationDbContext> options)
         : base(options)
@@ -35,6 +37,9 @@ public class ApplicationDbContext : IdentityDbContext<ApplicationUser, IdentityR
     public DbSet<Notification> Notifications => Set<Notification>();
     public DbSet<BusinessInvoiceCounter> BusinessInvoiceCounters => Set<BusinessInvoiceCounter>();
     public DbSet<OutboxMessage> OutboxMessages => Set<OutboxMessage>();
+
+    // Shared by every API instance, so a password-reset token issued by one is accepted by another.
+    public DbSet<DataProtectionKey> DataProtectionKeys => Set<DataProtectionKey>();
 
     public async Task<IDbContextTransaction> BeginTransactionAsync(CancellationToken cancellationToken = default)
     {
@@ -58,6 +63,41 @@ public class ApplicationDbContext : IdentityDbContext<ApplicationUser, IdentityR
              """).ToListAsync(cancellationToken);
 
         return results.Single();
+    }
+
+    // Nothing is composed over either claim query, so EF sends the SQL as written and FOR UPDATE
+    // applies to the statement itself.
+
+    public Task<List<Invoice>> ClaimOverdueInvoicesAsync(
+        DateTime dueBefore, int batchSize, CancellationToken cancellationToken = default)
+    {
+        // xmin is a system column, which * omits; it populates the concurrency token. Status and
+        // ArchivedAt are literals so the planner can match the partial index on DueDate.
+        return Invoices
+            .FromSql(
+                $"""
+                 SELECT *, xmin FROM "Invoices"
+                 WHERE "Status" = 'Unpaid' AND "ArchivedAt" IS NULL AND "DueDate" < {dueBefore}
+                 ORDER BY "DueDate"
+                 LIMIT {batchSize}
+                 FOR UPDATE SKIP LOCKED
+                 """)
+            .ToListAsync(cancellationToken);
+    }
+
+    public Task<List<OutboxMessage>> ClaimOutboxMessagesAsync(
+        DateTime now, int batchSize, CancellationToken cancellationToken = default)
+    {
+        return OutboxMessages
+            .FromSql(
+                $"""
+                 SELECT * FROM "OutboxMessages"
+                 WHERE "ProcessedAt" IS NULL AND ("NextAttemptAt" IS NULL OR "NextAttemptAt" <= {now})
+                 ORDER BY "OccurredAt"
+                 LIMIT {batchSize}
+                 FOR UPDATE SKIP LOCKED
+                 """)
+            .ToListAsync(cancellationToken);
     }
 
     public async Task<Notification?> ClaimNextDueReminderAsync(

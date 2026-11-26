@@ -19,8 +19,18 @@ namespace InvoiceTracker.UnitTests.TestSupport;
 /// </summary>
 public class TestApplicationDbContext : DbContext, IApplicationDbContext
 {
-    public TestApplicationDbContext(DbContextOptions<TestApplicationDbContext> options) : base(options)
+    private readonly TestDbProbe? _probe;
+
+    public TestApplicationDbContext(DbContextOptions<TestApplicationDbContext> options, TestDbProbe? probe = null)
+        : base(options)
     {
+        _probe = probe;
+    }
+
+    public override Task<int> SaveChangesAsync(CancellationToken cancellationToken = default)
+    {
+        _probe?.BeforeSave?.Invoke();
+        return base.SaveChangesAsync(cancellationToken);
     }
 
     public DbSet<Business> Businesses => Set<Business>();
@@ -34,7 +44,37 @@ public class TestApplicationDbContext : DbContext, IApplicationDbContext
 
     public Task<IDbContextTransaction> BeginTransactionAsync(CancellationToken cancellationToken = default)
     {
-        return Task.FromResult<IDbContextTransaction>(new NoOpDbContextTransaction());
+        return Task.FromResult<IDbContextTransaction>(new NoOpDbContextTransaction(() =>
+        {
+            if (_probe is not null)
+            {
+                _probe.Commits++;
+            }
+        }));
+    }
+
+    // The two claims below stand in for the production FOR UPDATE SKIP LOCKED statements with plain
+    // LINQ. They lock nothing; the real SQL is covered by the integration tests.
+    public Task<List<Invoice>> ClaimOverdueInvoicesAsync(
+        DateTime dueBefore, int batchSize, CancellationToken cancellationToken = default)
+    {
+        _probe?.ClaimBatchSizes.Add(batchSize);
+        return Invoices
+            .Where(i => i.Status == InvoiceStatus.Unpaid && i.ArchivedAt == null && i.DueDate < dueBefore)
+            .OrderBy(i => i.DueDate)
+            .Take(batchSize)
+            .ToListAsync(cancellationToken);
+    }
+
+    public Task<List<OutboxMessage>> ClaimOutboxMessagesAsync(
+        DateTime now, int batchSize, CancellationToken cancellationToken = default)
+    {
+        _probe?.ClaimBatchSizes.Add(batchSize);
+        return OutboxMessages
+            .Where(m => m.ProcessedAt == null && (m.NextAttemptAt == null || m.NextAttemptAt <= now))
+            .OrderBy(m => m.OccurredAt)
+            .Take(batchSize)
+            .ToListAsync(cancellationToken);
     }
 
     /// <summary>
@@ -162,22 +202,36 @@ public class TestApplicationDbContext : DbContext, IApplicationDbContext
 }
 
 /// <summary>
+/// Register as a singleton to observe claims and commits, or to make a save fail.
+/// </summary>
+public sealed class TestDbProbe
+{
+    public List<int> ClaimBatchSizes { get; } = new();
+
+    public int Commits { get; set; }
+
+    public Action? BeforeSave { get; set; }
+}
+
+/// <summary>
 /// No-op stand-in for <see cref="IDbContextTransaction"/> used only by <see cref="TestApplicationDbContext"/>
 /// — EF Core's in-memory provider has no real transaction to begin/commit/roll back.
 /// </summary>
-internal sealed class NoOpDbContextTransaction : IDbContextTransaction
+internal sealed class NoOpDbContextTransaction(Action? onCommit = null) : IDbContextTransaction
 {
     public Guid TransactionId { get; } = Guid.NewGuid();
 
-    public void Commit()
-    {
-    }
+    public void Commit() => onCommit?.Invoke();
 
     public void Rollback()
     {
     }
 
-    public Task CommitAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+    public Task CommitAsync(CancellationToken cancellationToken = default)
+    {
+        onCommit?.Invoke();
+        return Task.CompletedTask;
+    }
 
     public Task RollbackAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
 

@@ -16,4 +16,10 @@ public class OutboxMessage
 
     // null = not yet published. Set the moment the relay successfully publishes this row to Kafka.
     public DateTime? ProcessedAt { get; set; }
+
+    // Failed publish attempts so far. A row is retried with backoff and never abandoned.
+    public int AttemptCount { get; set; }
+
+    // null = eligible now. Set after a failed publish to the earliest time of the next attempt.
+    public DateTime? NextAttemptAt { get; set; }
 }

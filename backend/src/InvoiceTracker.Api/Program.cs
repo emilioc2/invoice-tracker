@@ -70,8 +70,8 @@ builder.Services.AddCors(options =>
     });
 });
 
-// The rest of the overdue pipeline (KafkaEventPublisher, OverdueNotificationConsumer,
-// OverdueReminderDispatcher) is registered inside AddInfrastructure. These two
+// The rest of the overdue pipeline (KafkaEventPublisher, KafkaTopicProvisioner,
+// OverdueNotificationConsumer, OverdueReminderDispatcher) is registered inside AddInfrastructure. These two
 // live in the Api project itself (see architecture.md's folder layout) because they only depend
 // on IApplicationDbContext/IEventPublisher, not on Kafka directly.
 builder.Services.AddHostedService<OverdueInvoiceScannerService>();
@@ -129,6 +129,9 @@ var app = builder.Build();
 JwtSecretGuard.EnsureConfigured(app.Environment.EnvironmentName, app.Configuration["Jwt:Secret"]);
 
 // Configure the HTTP request pipeline.
+// First, so that everything below sees the real client IP and protocol.
+app.UseTrustedForwardedHeaders(app.Configuration);
+
 if (app.Environment.IsDevelopment())
 {
     app.UseSwagger();

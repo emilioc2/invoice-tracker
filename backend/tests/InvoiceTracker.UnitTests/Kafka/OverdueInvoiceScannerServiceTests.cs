@@ -209,6 +209,82 @@ public class OverdueInvoiceScannerServiceTests
         await AssertScanResultAsync(scopeFactory, invoiceId, InvoiceStatus.Overdue, expectedOutboxCount: 1);
     }
 
+    private static async Task<(IServiceScopeFactory ScopeFactory, TestDbProbe Probe)> SeedManyAsync(int count)
+    {
+        var probe = new TestDbProbe();
+        var scopeFactory = ScopeFactoryHelper.BuildScopeFactory(services => services.AddSingleton(probe));
+
+        using var scope = scopeFactory.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<IApplicationDbContext>();
+        var (business, client) = SeedBusinessAndClient(db);
+        db.Invoices.AddRange(Enumerable.Range(0, count).Select(_ =>
+            MakeInvoice(business.Id, client.Id, InvoiceStatus.Unpaid, Utc("2026-03-01T00:00:00Z"))));
+        await db.SaveChangesAsync();
+
+        return (scopeFactory, probe);
+    }
+
+    private static async Task<(int Overdue, int Outbox)> CountAsync(IServiceScopeFactory scopeFactory)
+    {
+        using var scope = scopeFactory.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<IApplicationDbContext>();
+        return (await db.Invoices.CountAsync(i => i.Status == InvoiceStatus.Overdue),
+            await db.OutboxMessages.CountAsync());
+    }
+
+    [Fact]
+    public async Task ClaimsBatchesOfOneHundred_UntilNoneIsLeft_CommittingEachBatch()
+    {
+        var (scopeFactory, probe) = await SeedManyAsync(250);
+
+        await ScanAsync(CreateScanner(scopeFactory, new SettableTimeProvider()));
+
+        probe.ClaimBatchSizes.Should().Equal(100, 100, 100, 100);
+        // Three batches, plus the empty claim that ends the pass.
+        probe.Commits.Should().Be(4);
+        (await CountAsync(scopeFactory)).Should().Be((250, 250));
+    }
+
+    [Fact]
+    public async Task AConflictingBatchIsRetried_AndEarlierBatchesStayCommitted()
+    {
+        var (scopeFactory, probe) = await SeedManyAsync(150);
+        var saves = 0;
+        // The second batch's first save conflicts.
+        probe.BeforeSave = () =>
+        {
+            if (++saves == 2)
+            {
+                throw new DbUpdateConcurrencyException("injected");
+            }
+        };
+
+        await ScanAsync(CreateScanner(scopeFactory, new SettableTimeProvider()));
+
+        saves.Should().Be(3);
+        (await CountAsync(scopeFactory)).Should().Be((150, 150));
+    }
+
+    [Fact]
+    public async Task ABatchThatAlwaysConflicts_EndsThePassAtTheRetryLimit()
+    {
+        var (scopeFactory, probe) = await SeedManyAsync(150);
+        var saves = 0;
+        probe.BeforeSave = () =>
+        {
+            if (++saves > 1)
+            {
+                throw new DbUpdateConcurrencyException("injected");
+            }
+        };
+
+        await ScanAsync(CreateScanner(scopeFactory, new SettableTimeProvider()));
+
+        // The first batch, then the second batch's attempt and three retries.
+        saves.Should().Be(5);
+        (await CountAsync(scopeFactory)).Should().Be((100, 100));
+    }
+
     [Fact]
     public async Task ArchivedUnpaidInvoice_PastDueDate_IsNotFlipped()
     {

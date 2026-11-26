@@ -1,5 +1,6 @@
 using System.Security.Claims;
 using System.Text;
+using Confluent.Kafka;
 using InvoiceTracker.Application.Common.Interfaces;
 using InvoiceTracker.Application.Common.Models;
 using InvoiceTracker.Infrastructure.Email;
@@ -8,11 +9,13 @@ using InvoiceTracker.Infrastructure.Messaging;
 using InvoiceTracker.Infrastructure.Pdf;
 using InvoiceTracker.Infrastructure.Persistence;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Options;
 using Microsoft.IdentityModel.Tokens;
 using QuestPDF.Infrastructure;
 
@@ -41,6 +44,12 @@ public static class DependencyInjection
             })
             .AddEntityFrameworkStores<ApplicationDbContext>()
             .AddDefaultTokenProviders();
+
+        // Identity's password-reset tokens are protected with these keys. Keeping them in Postgres
+        // under a fixed application name makes a token valid on any instance and across redeploys.
+        services.AddDataProtection()
+            .SetApplicationName("InvoiceTracker")
+            .PersistKeysToDbContext<ApplicationDbContext>();
 
         var jwtSettings = configuration.GetSection("Jwt").Get<JwtSettings>() ?? new JwtSettings();
         services.Configure<JwtSettings>(configuration.GetSection("Jwt"));
@@ -126,6 +135,12 @@ public static class DependencyInjection
 
         services.Configure<KafkaSettings>(configuration.GetSection("Kafka"));
         services.AddSingleton<IEventPublisher, KafkaEventPublisher>();
+        services.AddSingleton<IAdminClient>(provider => new AdminClientBuilder(new AdminClientConfig
+        {
+            BootstrapServers = provider.GetRequiredService<IOptions<KafkaSettings>>().Value.BootstrapServers
+        }).Build());
+        services.AddSingleton<OverdueTopicReadiness>();
+        services.AddHostedService<KafkaTopicProvisioner>();
         services.AddHostedService<OverdueNotificationConsumer>();
         services.AddHostedService<OverdueReminderDispatcher>();
 

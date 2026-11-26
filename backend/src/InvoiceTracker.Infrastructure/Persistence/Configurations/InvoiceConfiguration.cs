@@ -43,8 +43,12 @@ public class InvoiceConfiguration : IEntityTypeConfiguration<Invoice>
             .HasForeignKey(li => li.InvoiceId)
             .OnDelete(DeleteBehavior.Cascade);
 
-        // Hit by the overdue scanner, the filtered invoice list endpoint, and
-        // the dashboard summary.
+        // The overdue scanner's claim spans all businesses, so the BusinessId-led index below cannot
+        // serve it.
+        builder.HasIndex(i => i.DueDate)
+            .HasFilter("\"Status\" = 'Unpaid' AND \"ArchivedAt\" IS NULL");
+
+        // Hit by the filtered invoice list endpoint and the dashboard summary.
         builder.HasIndex(i => new { i.BusinessId, i.Status, i.DueDate });
 
         // Hit by list queries that filter active/archived invoices per business.

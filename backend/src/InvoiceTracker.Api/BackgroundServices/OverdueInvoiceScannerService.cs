@@ -22,6 +22,7 @@ public class OverdueInvoiceScannerService : BackgroundService
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
 
+    private const int BatchSize = 100;
     private const int MaxConflictRetries = 3;
 
     private readonly IServiceScopeFactory _scopeFactory;
@@ -68,32 +69,43 @@ public class OverdueInvoiceScannerService : BackgroundService
     }
 
     /// <summary>
-    /// One scheduled pass. If an invoice changed between the pass reading and saving it, the whole
-    /// attempt rolls back and is re-run from the query, a bounded number of times (see
-    /// architecture.md's "Concurrency conflicts").
+    /// One scheduled pass: batches until none is left to claim. If an invoice changed between a batch
+    /// reading and saving it, that batch rolls back and is re-run from the claim, a bounded number of
+    /// times (see architecture.md's "Concurrency conflicts"); earlier batches stay committed.
     /// </summary>
     private async Task ScanAsync(CancellationToken cancellationToken)
     {
-        for (var retry = 0; retry <= MaxConflictRetries; retry++)
+        var retries = 0;
+
+        while (!cancellationToken.IsCancellationRequested)
         {
             try
             {
-                await ScanOnceAsync(cancellationToken);
-                return;
+                if (!await ScanBatchAsync(cancellationToken))
+                {
+                    return;
+                }
+
+                retries = 0;
             }
             catch (DbUpdateConcurrencyException ex)
             {
                 _logger.LogWarning(ex,
                     "Overdue invoice scan hit a concurrent change (attempt {Attempt} of {MaxAttempts}).",
-                    retry + 1, MaxConflictRetries + 1);
+                    retries + 1, MaxConflictRetries + 1);
+
+                if (retries++ == MaxConflictRetries)
+                {
+                    _logger.LogWarning("Overdue invoice scan gave up after repeated conflicts; leaving the work to the next scheduled pass.");
+                    return;
+                }
             }
         }
-
-        _logger.LogWarning("Overdue invoice scan gave up after repeated conflicts; leaving the work to the next scheduled pass.");
     }
 
-    // A fresh scope per attempt: no tracked entities or pending outbox rows survive a failed one.
-    private async Task ScanOnceAsync(CancellationToken cancellationToken)
+    // A fresh scope per batch and per retry: no tracked entities or pending outbox rows carry over.
+    // Returns false once there is nothing left to claim.
+    private async Task<bool> ScanBatchAsync(CancellationToken cancellationToken)
     {
         using var scope = _scopeFactory.CreateScope();
         var dbContext = scope.ServiceProvider.GetRequiredService<IApplicationDbContext>();
@@ -105,14 +117,13 @@ public class OverdueInvoiceScannerService : BackgroundService
 
         await using var transaction = await dbContext.BeginTransactionAsync(cancellationToken);
 
-        var overdueInvoices = await dbContext.Invoices
-            .Where(i => i.Status == InvoiceStatus.Unpaid && i.DueDate < startOfTodayUtc && i.ArchivedAt == null)
-            .ToListAsync(cancellationToken);
+        // Locks the rows until commit; another instance skips them rather than flagging them too.
+        var overdueInvoices = await dbContext.ClaimOverdueInvoicesAsync(startOfTodayUtc, BatchSize, cancellationToken);
 
         if (overdueInvoices.Count == 0)
         {
             await transaction.CommitAsync(cancellationToken);
-            return;
+            return false;
         }
 
         var clientIds = overdueInvoices.Select(i => i.ClientId).Distinct().ToList();
@@ -124,7 +135,7 @@ public class OverdueInvoiceScannerService : BackgroundService
         {
             // Legality is centralized in Invoice.TransitionTo (see architecture.md's "Domain
             // invariants: centralized status transitions") — this guards the only legal starting
-            // status for this transition even though the query above already filters to Unpaid.
+            // status for this transition even though the claim above already filters to Unpaid.
             invoice.TransitionTo(InvoiceStatus.Overdue);
             invoice.LastModifiedDate = now;
 
@@ -165,5 +176,6 @@ public class OverdueInvoiceScannerService : BackgroundService
         await transaction.CommitAsync(cancellationToken);
 
         _logger.LogInformation("Flagged {Count} invoice(s) as Overdue and queued their outbox events.", overdueInvoices.Count);
+        return true;
     }
 }

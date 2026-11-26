@@ -54,7 +54,7 @@ backend/
 │   ├── InvoiceTracker.Infrastructure/        # EF Core, Identity, Kafka, Resend, QuestPDF — the adapters
 │   │   ├── Persistence/                    # ApplicationDbContext, EF entity configs, Migrations
 │   │   ├── Identity/                       # ASP.NET Core Identity wiring, JWT token generation
-│   │   ├── Messaging/                      # KafkaEventPublisher, OverdueNotificationConsumer and OverdueReminderDispatcher (hosted services)
+│   │   ├── Messaging/                      # KafkaEventPublisher; KafkaTopicProvisioner, OverdueNotificationConsumer and OverdueReminderDispatcher (hosted services)
 │   │   ├── Email/                          # ResendEmailSender : IEmailSender (JSON POST with base64-encoded attachments, not multipart/form-data), NoOpEmailSender : IEmailSender (logs attachment filename/size) — ResendEmailSender is used when a real Resend API key is configured (any environment); NoOpEmailSender is the fallback otherwise, including Development without a key configured
 │   │   └── Pdf/                            # QuestPdfInvoiceGenerator : IPdfGenerator
 │   └── InvoiceTracker.Api/                  # Controllers, composition root, Program.cs
@@ -70,7 +70,7 @@ backend/
 
 **UI display note:** the `UserRole.Owner` enum value shown above (and the `"Owner"` string persisted in the `Users.Role` column) is unchanged. The frontend now displays this role to end users as "Admin" — a presentation-layer label only, implemented entirely in frontend display strings. Every other reference to "Owner" in this document (API routes, role checks, test plan, etc.) refers to this same internal/persisted value.
 
-**Indexing:** given the deliberately tight hosting budget (a single `t3.micro`), `Invoices` should carry a composite index on `(BusinessId, Status, DueDate)` — it's hit by the overdue scanner's periodic query, the filtered invoice list endpoint, and the dashboard summary. `Clients` should index `(BusinessId, Status)` since every client list query filters on both. `Invoices` should additionally index `(BusinessId, ArchivedAt)` — Invoice's `ArchivedAt` remains separate from its `Status` workflow (see the domain invariants section below), so it needs its own index rather than being covered by the `(BusinessId, Status, DueDate)` index above.
+**Indexing:** given the deliberately tight hosting budget (a single `t3.micro`), `Invoices` should carry a composite index on `(BusinessId, Status, DueDate)` — it's hit by the filtered invoice list endpoint and the dashboard summary. The overdue scanner's query spans all businesses, so it has its own partial index: `Invoices (DueDate) WHERE "Status" = 'Unpaid' AND "ArchivedAt" IS NULL`. `Clients` should index `(BusinessId, Status)` since every client list query filters on both. `Invoices` should additionally index `(BusinessId, ArchivedAt)` — Invoice's `ArchivedAt` remains separate from its `Status` workflow (see the domain invariants section below), so it needs its own index rather than being covered by the `(BusinessId, Status, DueDate)` index above.
 
 ## Domain invariants: centralized status transitions
 
@@ -219,7 +219,7 @@ Every route above that writes an existing invoice (`PUT`, `send`, `mark-paid`, `
 
 **PDF generation — single query:** `GET /api/invoices/{id}/pdf` should assemble the invoice (with line items), client, and business data needed for the template via one query with the necessary joins/projections (scoped by the current business), not three sequential round trips — the business lookup in particular has no dependency on the invoice query's result and shouldn't wait on it.
 
-**Security hardening (startup guard, rate limiting, HSTS):** three operational hardening measures, added following an external code review, sit in `Program.cs` alongside the pipeline above. (1) A startup guard (`JwtSecretGuard`) refuses to let the app start in any non-Development environment if the configured `Jwt:Secret` is missing or exactly matches the Development-only placeholder committed in `appsettings.Development.json` — otherwise every JWT in that environment would be signed with a secret that's public in this repo's history. (2) The brute-force-sensitive auth actions (`login`, `register`, `forgot-password`, `reset-password`, `change-password`) carry `[EnableRateLimiting("auth")]`, backed by a fixed-window limiter partitioned per client IP and configured via `RateLimiting:Auth:PermitLimit`/`WindowSeconds` — 10 requests/60 seconds in `appsettings.json`'s production default, rejecting the excess with a plain `429` (no queueing). `appsettings.Development.json` overrides this with a much higher limit so local dev and the integration test suite's many rapid register/login calls never trip it; the dedicated rate-limiter integration test builds its own short-lived `WithWebHostBuilder` host with a tiny limit instead of relying on that shared config. (3) `UseHsts()` runs before `UseHttpsRedirection()` whenever the environment isn't Development, matching ASP.NET Core's documented ordering.
+**Security hardening (startup guard, rate limiting, HSTS):** three operational hardening measures, added following an external code review, sit in `Program.cs` alongside the pipeline above. (1) A startup guard (`JwtSecretGuard`) refuses to let the app start in any non-Development environment if the configured `Jwt:Secret` is missing or exactly matches the Development-only placeholder committed in `appsettings.Development.json` — otherwise every JWT in that environment would be signed with a secret that's public in this repo's history. (2) The brute-force-sensitive auth actions (`login`, `register`, `forgot-password`, `reset-password`, `change-password`) carry `[EnableRateLimiting("auth")]`, backed by a fixed-window limiter partitioned per client IP and configured via `RateLimiting:Auth:PermitLimit`/`WindowSeconds` — 10 requests/60 seconds in `appsettings.json`'s production default, rejecting the excess with a plain `429` (no queueing). `appsettings.Development.json` overrides this with a much higher limit so local dev and the integration test suite's many rapid register/login calls never trip it; the dedicated rate-limiter integration test builds its own short-lived `WithWebHostBuilder` host with a tiny limit instead of relying on that shared config. (3) `UseHsts()` runs before `UseHttpsRedirection()` whenever the environment isn't Development, matching ASP.NET Core's documented ordering. Behind a reverse proxy, the client IP and protocol these measures rely on come from forwarded headers — see "Running multiple API instances and behind a proxy" below.
 
 ## Optimistic concurrency on `Invoice`
 
@@ -229,41 +229,59 @@ Every route above that writes an existing invoice (`PUT`, `send`, `mark-paid`, `
 - **All or nothing:** the invoice row update and every related change (e.g. `UpdateInvoice`'s line-item removal and insertion) are committed in one transaction, so a conflict leaves all of them unapplied. Line items carry no token of their own.
 - **API response:** a conflict on any of the five API writes returns `409 Conflict` with the existing error body shape, `{ title }`. The `title` is human-readable and tells the user the invoice was changed and to review it and retry. The translation lives in one place (the API's exception-handling middleware), not in each handler. The server does not retry these requests.
 - **Send:** the conflict surfaces on the status-transition save, before the PDF is generated, so a losing Send creates no `Notification` row and sends no email.
-- **Scanner:** handled by bounded retry — see "`OverdueInvoiceScannerService`" below.
+- **Scanner:** locks the invoices it claims (`FOR UPDATE SKIP LOCKED`) and keeps the `xmin` check with bounded retry — see "`OverdueInvoiceScannerService`" below. An API write to an invoice the scanner has locked waits for the scanner's batch to commit, then fails the `xmin` check and returns `409`.
 - **Limit of the check:** it covers the interval between the server's own read and save within one request or scan pass. The client supplies no version, so an edit form opened before another user's already-saved change is not detected (out of scope — see `requirements.md`). A request that reads the invoice after the other change was saved is not a conflict; the existing rules (status transitions, Draft-only edit lock) apply to it.
 
 ## Kafka: overdue-notification pipeline
 
-Four hosted (`BackgroundService`) components, all running inside `InvoiceTracker.Api` (no separate deployable project) — each communicates with the others only via the database or the Kafka topic, never by direct method call, so they could be split into independent processes later with no code change beyond deployment config.
+Four hosted (`BackgroundService`) pipeline components, all running inside `InvoiceTracker.Api` (no separate deployable project) — each communicates with the others only via the database or the Kafka topic, never by direct method call, so they could be split into independent processes later with no code change beyond deployment config. A fifth hosted service creates the topic at startup (see "Kafka topic configuration" below). Every component is safe to run in more than one API instance at once.
 
 ### 1. `OverdueInvoiceScannerService` — flags overdue invoices, writes an outbox entry
 
-Runs on an interval (e.g. every 15 minutes). In a **single database transaction**:
-1. Query `Invoices WHERE Status = Unpaid AND DueDate < startOfTodayUtc AND ArchivedAt IS NULL`, where `startOfTodayUtc` is 00:00 UTC on the current UTC date
-2. For each match: flip `Status → Overdue`, save
-3. Insert an `OutboxMessage` row for the same invoice
+Runs on an interval (e.g. every 15 minutes). A pass works through the eligible invoices in batches of up to 100. Each batch uses a fresh scope and a **single database transaction**:
+1. Claim up to 100 rows of `Invoices WHERE Status = Unpaid AND DueDate < startOfTodayUtc AND ArchivedAt IS NULL` with `FOR UPDATE SKIP LOCKED`, where `startOfTodayUtc` is 00:00 UTC on the current UTC date
+2. For each claimed invoice: flip `Status → Overdue` and insert an `OutboxMessage` row for it
+3. Save and commit, which releases the row locks
+
+The pass repeats until a claim returns no rows.
+
+**Claim:** exposed as a method on `IApplicationDbContext` (as the reminder claim is), so no PostgreSQL-specific SQL leaks into the scanner. It runs inside the batch's transaction and returns tracked entities. Implementation constraints:
+- The raw query must select the `xmin` system column as well as the data columns (`SELECT *` omits it), so the concurrency token is populated.
+- The whole query, including `LIMIT` and `FOR UPDATE SKIP LOCKED`, is written in the SQL; no LINQ operator is composed over it.
+- The `Status = 'Unpaid'` and `ArchivedAt IS NULL` conditions are written as SQL literals, not parameters, so the planner can use the partial index (see "Indexing" above).
+
+**Multiple instances:** a row claimed by one instance is skipped, not waited on, by another, and no longer matches once committed as `Overdue`. Two instances therefore never flag the same invoice or queue two events for one transition. A row locked by any other open transaction is also skipped, and is picked up by a later pass if still eligible.
 
 **Overdue cutoff:** the comparison is against the start of the current UTC day, not the current instant, so an invoice is never flagged on its due date. An invoice due today becomes eligible from 00:00 UTC the following day and is picked up by the next scan. Dates are evaluated in UTC; per-business time zones are not supported (see `requirements.md`'s "Overdue eligibility").
 
 Using the transactional outbox pattern here (rather than publishing to Kafka directly from the scanner) means the "this invoice is now overdue" fact and "an event needs to be published for it" fact are committed atomically. If the process crashes right after, nothing is lost — the outbox row is already durably recorded and will be picked up on the next relay pass, even though the invoice itself won't be re-selected by the scanner's query (it's no longer freshly overdue, but its outbox row is still unprocessed).
 
-**Concurrency conflicts:** an invoice selected by the scan can be changed (e.g. marked `Paid`, cancelled, or archived) before the scan saves. The `xmin` token (see "Optimistic concurrency on `Invoice`" above) makes that save fail, so the scanner never overwrites the newer state with `Overdue`.
-- The whole pass rolls back: no status changes and no `OutboxMessage` rows are committed, including those for invoices that did not conflict.
-- The scanner then re-runs the pass from the query, in a new transaction with no tracked entities or pending outbox rows carried over from the failed attempt. An invoice that is no longer eligible is therefore not selected.
-- Retries are bounded by a small fixed limit. Once it is reached, the scanner stops and leaves the work to the next scheduled pass.
+**Concurrency conflicts:** the row locks stop other writers from changing a claimed invoice until the batch commits (their write waits, then returns `409` — see "Optimistic concurrency on `Invoice`" above), so a scanner save is not expected to conflict. The `xmin` check and retry remain as a safeguard: if a save does conflict, the scanner never overwrites the newer state with `Overdue`.
+- The whole batch rolls back: none of its status changes or `OutboxMessage` rows are committed, including those for invoices that did not conflict. Batches already committed in the same pass stay committed.
+- The scanner then re-runs the batch from the claim, in a new transaction with no tracked entities or pending outbox rows carried over from the failed attempt. An invoice that is no longer eligible is therefore not claimed.
+- Retries of a batch are bounded by a small fixed limit. Once it is reached, the scanner ends the pass and leaves the remaining work to the next scheduled pass.
 
-**OutboxMessage entity**: `Id, Type, Payload (JSON), OccurredAt, ProcessedAt (nullable)`
-
-**Known limitation — single-instance only:** `OverdueInvoiceScannerService`'s scan-and-flip is not protected by any cross-instance mutual exclusion (no distributed/advisory lock). It assumes exactly one running instance of the API. This is consistent with the project's existing single-instance scope (one EC2 `t3.micro` running the full stack; the Kubernetes manifests are artifacts only, not a live cluster — see `requirements.md`). If the API is ever horizontally scaled, a distributed lock (or a Postgres advisory lock held for the duration of the scan) must be added around this step first — without it, two instances could race to flip and publish for the same invoice. (The `xmin` concurrency token stops two racing passes from both committing a flip for the same invoice, but it does not claim rows or divide work between instances; multi-instance support for the scan remains a later step. This limitation does not apply to `OverdueReminderDispatcher`, which claims its rows — see below.)
+**OutboxMessage entity**: `Id, Type, Payload (JSON), OccurredAt, ProcessedAt (nullable), AttemptCount, NextAttemptAt (nullable)`. `AttemptCount` (`int`, non-null, default 0) counts failed publish attempts. `NextAttemptAt` is the earliest time of the next attempt; null means eligible now. The migration adds both, so existing unprocessed rows are eligible immediately.
 
 ### 2. `OutboxRelayService` — publishes outbox entries to Kafka
 
-Runs on a short interval (e.g. every 10-30 seconds):
-1. Query `OutboxMessage WHERE ProcessedAt IS NULL`
-2. For each: publish `Payload` to the `invoice-overdue` Kafka topic via `IEventPublisher`
-3. On successful publish, set `ProcessedAt = now` and save
+Runs on a short interval (e.g. every 10-30 seconds), once the topic is ready (see "Kafka topic configuration" below). Each tick works through the eligible rows in batches of up to 20. Each batch uses a fresh scope and a **single database transaction**:
+1. Claim up to 20 rows of `OutboxMessage WHERE ProcessedAt IS NULL AND (NextAttemptAt IS NULL OR NextAttemptAt <= now)`, oldest `OccurredAt` first, with `FOR UPDATE SKIP LOCKED` (a method on `IApplicationDbContext`)
+2. For each: publish `Payload` via `IEventPublisher` to the topic named by `Kafka:OverdueTopic` (default `invoice-overdue`) — the same setting the provisioner and consumer use, never a hardcoded name
+3. On successful publish, set `ProcessedAt = now`; on failure, schedule a retry (below)
+4. Commit
 
-If Kafka is briefly unavailable, the relay simply retries on its next tick — the fact that the invoice went overdue is never lost, only the publish is delayed.
+The tick repeats until a claim returns no rows, or stops after 3 consecutive publish failures.
+
+**Failures and backoff:** a failed publish leaves `ProcessedAt` null, increments `AttemptCount` and sets `NextAttemptAt = now + min(15 s × 2^(AttemptCount − 1), 1 h)`, where `now` is the time of the failure and `AttemptCount` is the incremented value: 15 s, 30 s, 1 min, 2 min, 4 min, 8 min, 16 min, 32 min, then 1 h for every later failure. The delay calculation must not overflow for a large `AttemptCount`. There is no attempt limit: a row is never abandoned. A row waiting for its next attempt is not claimed, so a failing row does not block others.
+
+**Stopping:** the count of consecutive failures runs across the batches of one tick, and a success resets it. At 3, the relay attempts no further rows in that tick. It still commits the current batch, so successes stay marked, failures keep their new schedule, and unattempted rows are released unchanged.
+
+**Producer configuration (`KafkaEventPublisher`):** idempotence enabled (`EnableIdempotence = true`), `Acks = All`, `MessageTimeoutMs = 10000`. A publish that is not acknowledged within 10 seconds counts as a failure.
+
+**Delivery guarantee:** at-least-once. Row locks stop two instances publishing the same row at the same time, but if a process stops (or the commit fails) after publishing and before committing, every row published in that batch is published again (and that batch's `AttemptCount` and `NextAttemptAt` changes are lost). The idempotent producer only removes duplicates caused by its own internal retries. The consumer's `SourceEventId` check handles redelivered events.
+
+If Kafka is unavailable, rows are retried on the backoff schedule — the fact that the invoice went overdue is never lost, only the publish is delayed. After Kafka recovers, a row can wait up to its current delay (at most 1 hour) before it is published.
 
 ### 3. Event contract
 
@@ -292,7 +310,7 @@ The payload itself stays exactly as above — lightweight, summary fields only, 
 
 Kafka is not a retry mechanism for reminders. An uncommitted offset is not redelivered to a running consumer (its read position has already moved on; it returns to the committed offset only after a restart or partition reassignment), and committing a later message on the same partition commits past the earlier one. So the consumer only records what must be sent, and `OverdueReminderDispatcher` (below) owns delivery and retry. The consumer never calls `IInvoicePdfService` or `IEmailSender`.
 
-Subscribed to `invoice-overdue`, with auto-commit disabled. For each message:
+Subscribed to `invoice-overdue` once the topic is ready (see "Kafka topic configuration" below), with auto-commit disabled. Instances share one consumer group, so the topic's partitions are divided between them. For each message:
 
 1. Deserialize the event. **Unparseable:** log and commit the offset.
 2. Look up a `Notification` by `SourceEventId` = the event's `eventId`. **Exists, in any status:** nothing to do; commit.
@@ -354,7 +372,35 @@ Whether this is added as a new method on the existing `InvoiceEmailContentBuilde
 
 ### Kafka topic configuration
 
-Single-broker KRaft mode (no Zookeeper container) given this runs on one small VM: 1 partition (or 3 if headroom allows, for future horizontal scaling of the consumer), replication factor 1.
+Single-broker KRaft mode (no Zookeeper container) given this runs on one small VM.
+
+The application creates the `invoice-overdue` topic itself (name from `Kafka:OverdueTopic`) rather than relying on broker auto-creation. `KafkaTopicProvisioner`, a hosted service, runs at startup:
+
+- Partition count: `Kafka:OverdueTopicPartitions` (default 3). Replication factor: 1.
+- Topic missing: create it. A "topic already exists" response (another instance created it first) is success.
+- Topic exists with fewer partitions than configured: increase them to the configured count. A failure caused by another instance having already done so is success.
+- Topic exists with as many or more partitions: leave it unchanged (Kafka cannot reduce partitions).
+- Kafka unavailable: log and retry every 5 seconds. Neither startup nor the HTTP API waits for it, and the failure never stops the host.
+
+`OutboxRelayService` and `OverdueNotificationConsumer` do not produce or consume until provisioning has succeeded in their own process. They learn this from a shared in-process readiness signal, the one exception to the database-or-topic communication rule above. The scanner and dispatcher do not wait.
+
+Increasing the partition count changes which partition a given `InvoiceId` maps to. This is harmless here: each event is handled independently and deduplicated by `SourceEventId`, and the consumer's `AutoOffsetReset = Earliest` reads new partitions from the start.
+
+## Running multiple API instances and behind a proxy
+
+Several API instances may run against one database and one Kafka broker. The scanner, relay, consumer and dispatcher are each safe to run concurrently (see the pipeline sections above). The live deployment remains a single instance and the Kubernetes manifests keep their current replica count.
+
+**Data Protection keys:** ASP.NET Core Identity's password-reset tokens are protected with Data Protection keys. The keys are persisted in PostgreSQL (`Microsoft.AspNetCore.DataProtection.EntityFrameworkCore`: `ApplicationDbContext` implements `IDataProtectionKeyContext`, adding a `DataProtectionKeys` table by migration) and the application name is fixed (`SetApplicationName("InvoiceTracker")`). A reset token issued by one instance is therefore accepted by another, and survives a restart or redeploy. **Known limit:** the keys are stored unencrypted at rest, so anyone able to read the database (or a backup of it) can read them. Reset tokens issued before this change become invalid when it is deployed.
+
+**Forwarded headers:** `X-Forwarded-For` (client IP) and `X-Forwarded-Proto` (protocol) are honoured only when the request comes from a trusted network.
+
+- Configuration: `ForwardedHeaders:KnownNetworks`, a list of CIDR ranges, empty by default.
+- Empty: forwarded headers are ignored. The middleware must not be added with empty trust lists, because ASP.NET Core then accepts the headers from any sender.
+- Non-empty: the configured ranges replace the framework's default trusted networks and proxies.
+- The middleware runs before everything that reads the client IP or protocol, including HSTS, HTTPS redirection and rate limiting.
+- `docker-compose.prod.yml` configures both private ranges Docker allocates networks from: `172.16.0.0/12` and `192.168.0.0/16`. The API publishes no host port there, so it is reachable only through Caddy.
+
+**Known limit — auth rate limiting is per instance:** the limiter's counters are held in memory. With N instances behind a load balancer, one client IP can make up to N times the configured limit per window, and a restart resets the counters. There is no distributed limiter.
 
 ## Invoice send/resend email delivery
 
@@ -549,6 +595,19 @@ Pure domain/application logic, no database, no network:
 - FluentValidation validators — e.g. `CreateInvoiceCommandValidator` rejects empty line items, negative quantity/price, missing `ClientId`
 - Command handlers — using EF Core's in-memory provider (fast, no real Postgres) rather than mocking `DbContext` directly: e.g. `MarkInvoicePaidCommandHandler` throws for an invoice not in `Unpaid`/`Overdue`
 - Kafka pipeline components tested in isolation: `OverdueInvoiceScannerService`, `OutboxRelayService`, `OverdueNotificationConsumer`, and `OverdueReminderDispatcher` each get unit tests against mocked dependencies (`IEventPublisher`/`IEmailSender`/`IInvoicePdfService`) — no real Kafka broker in the test suite. End-to-end confidence that the full chain works together comes from manual verification against the real `docker-compose` stack, not an automated test.
+- `OverdueInvoiceScannerService` batching (claim faked):
+  - claims with a batch size of 100 and keeps claiming until a claim returns no rows, committing each batch separately
+  - a batch whose save throws `DbUpdateConcurrencyException` is retried in a fresh scope; earlier batches stay committed; at the retry limit the pass ends
+- `OutboxRelayService` (claim and `IEventPublisher` faked):
+  - claims batches of 20, one transaction each, and keeps claiming until a claim returns no rows; a successful publish sets `ProcessedAt`
+  - publishes to the configured `Kafka:OverdueTopic` (asserted with a non-default name)
+  - a failed publish leaves its row unprocessed, increments `AttemptCount`, sets `NextAttemptAt`, and the next row is still attempted
+  - with a controllable clock, delays are 15 s, 30 s, 1 min and so on, capped at 1 h, including for a very large `AttemptCount`; a row is still retried after many failures
+  - the tick stops after 3 consecutive failures, including when they span two batches, and still commits earlier successes; a success between failures resets the count
+  - nothing is claimed or published before the topic is ready
+- `KafkaEventPublisher` producer configuration has idempotence enabled, `Acks = All` and a 10-second message timeout
+- Topic provisioning (Kafka admin client behind a fake): creates a missing topic with the configured partition count (default 3) and replication factor 1; increases a topic with fewer partitions; leaves one with as many or more; treats "already exists" as success; when the broker is unavailable, retries without throwing out of the hosted service, and signals ready only after success
+- Forwarded headers (in-memory test host, controlled remote address): with no known networks, `X-Forwarded-For` and `X-Forwarded-Proto` are ignored; from a trusted network they are applied; from an untrusted address they are ignored; two forwarded client IPs behind one trusted proxy get separate rate-limit partitions
 - `OverdueNotificationConsumer` (ingest only; `IEmailSender` and `IInvoicePdfService` are never called):
   - a new event for an owed invoice inserts one `OverdueReminder` row (`Pending`, `AttemptCount = 0`, `NextAttemptAt` set, `Message` = the reminder template with greeting, amount due, due date, closing) and commits
   - an existing row in each status (`Pending`, `Sent`, `Failed`) is left unchanged and the offset is committed; a unique-violation race is committed
@@ -586,8 +645,21 @@ Full HTTP pipeline, real database, real migrations:
   - each of update, send, mark-paid, cancel, and archive returns `409` with a `title`, and the competing change remains intact
   - a losing update leaves the invoice fields and line items unchanged
   - a losing send calls `IEmailSender` zero times and creates no `Notification` row
-  - a scanner pass whose save conflicts commits no status changes and no `OutboxMessage` rows from that attempt; the retry leaves an invoice marked `Paid` in the meantime as `Paid` with no outbox row, and still flags the other eligible invoices
-  - a scanner pass that conflicts on every attempt stops at the retry limit and commits nothing
+  - a scanner batch whose save conflicts (injected, since a competing writer cannot change a locked row) commits no status changes and no `OutboxMessage` rows from that attempt; the retry flags the eligible invoices once
+  - a scanner batch that conflicts on every attempt stops at the retry limit and commits nothing from that batch
+  - a competing write to an invoice the scanner has claimed waits for the batch to commit, then fails with a concurrency conflict (`409` through the API) and leaves the invoice `Overdue`
+- Multi-instance claiming (real Postgres; separate `DbContext`s; held open transactions rather than timing):
+  - while one transaction holds a claim, a second invoice claim returns only other rows, without waiting
+  - two scanner passes over the same data flag each invoice once and create exactly one `OutboxMessage` per invoice
+  - with more than 100 eligible invoices, one pass flags them all
+  - a row locked by another transaction is skipped and flagged by a later pass; ineligible invoices (not `Unpaid`, due today, archived) are never claimed
+  - the claimed entities carry their `xmin` token
+  - the same skip-locked behaviour for outbox claims, which return at most 20 eligible rows, oldest first; two relays running together publish each row once
+  - outbox claims exclude processed rows and rows whose `NextAttemptAt` is in the future, and include rows with it null or past; older rows that are backing off do not stop newer rows being claimed
+  - the migration leaves existing outbox rows with `AttemptCount = 0` and `NextAttemptAt` null
+  - the migration creates the partial index on `DueDate`
+- Data Protection: a password-reset token issued by one application host is accepted by a second host sharing the database, including after the first is disposed; the key is stored in `DataProtectionKeys`
+- Startup with an unreachable Kafka bootstrap address: the API starts and serves requests
 - Reminder dispatch (real Postgres; fake `IEmailSender`; claiming and passes invoked directly rather than by timing):
   - concurrent claims from separate `DbContext`s never return the same row; a row locked by one open claim is skipped, not waited on, by the other
   - only eligible rows are claimed: not `Sent`, not `InvoiceSent`, not `NextAttemptAt` null or in the future, not under a live lease, not at 5 attempts
@@ -635,7 +707,7 @@ The actual `README.md`, written once implementation starts, will cover:
 8. Database migrations — how they're applied (auto-applied on container startup, or manual `dotnet ef database update`)
 9. Deployment — Vercel's git-integration for the frontend; GitHub Actions building/pushing the API image to GHCR, then how it's rolled out on the EC2 instance; note on the Kubernetes manifests being present but not live
 10. CI/CD — what the GitHub Actions pipeline actually runs
-11. **Design decisions & trade-offs** — the most important section: clean architecture + CQRS/MediatR, JWT+Identity over cookie auth, transactional outbox for Kafka publishing, database-driven reminder retry rather than Kafka redelivery, KRaft mode Kafka, the Resend sandbox-mode delivery limitation, the `t3.micro` RAM trade-off and mitigations, why K8s manifests aren't live, Draft-only invoice editing, centralized status transitions (`TransitionTo`) applied consistently across Invoice/Client/User, soft-delete via `Status`/`ArchivedAt` over hard delete, per-business invoice numbering under concurrency, idempotent Kafka consumption via `SourceEventId`, duplicate-send protection via the Resend `Idempotency-Key`
+11. **Design decisions & trade-offs** — the most important section: clean architecture + CQRS/MediatR, JWT+Identity over cookie auth, transactional outbox for Kafka publishing, database-driven reminder retry rather than Kafka redelivery, KRaft mode Kafka, the Resend sandbox-mode delivery limitation, the `t3.micro` RAM trade-off and mitigations, why K8s manifests aren't live, Draft-only invoice editing, centralized status transitions (`TransitionTo`) applied consistently across Invoice/Client/User, soft-delete via `Status`/`ArchivedAt` over hard delete, per-business invoice numbering under concurrency, idempotent Kafka consumption via `SourceEventId`, duplicate-send protection via the Resend `Idempotency-Key`, multi-instance safety through `FOR UPDATE SKIP LOCKED` claims, shared Data Protection keys, trusted-network forwarded headers, per-instance rate limiting
 12. Known limitations / possible future work — ties back to `requirements.md`'s out-of-scope list
 13. Folder structure overview (brief, linking back to this document)
 

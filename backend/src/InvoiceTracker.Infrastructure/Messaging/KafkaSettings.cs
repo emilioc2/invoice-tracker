@@ -10,5 +10,7 @@ public class KafkaSettings
 
     public string OverdueTopic { get; set; } = "invoice-overdue";
 
+    public int OverdueTopicPartitions { get; set; } = 3;
+
     public string ConsumerGroupId { get; set; } = "invoice-tracker-overdue-consumer";
 }

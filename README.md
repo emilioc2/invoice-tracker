@@ -138,7 +138,7 @@ There are two independent email-sending paths, and three ways to verify either o
 | Trigger | Flow |
 |---|---|
 | Manual — `POST /api/invoices/{id}/send` or `POST /api/invoices/{id}/resend-email` | Handler calls `IEmailSender.SendAsync` directly within the request; the response body's `emailDelivery.status` already tells you `Sent` or `Failed` with no further digging needed. |
-| Automatic overdue reminder | `OverdueInvoiceScannerService` (every `Kafka:OverdueScanIntervalMinutes`, default 15 min) flags `Unpaid`, non-archived invoices whose due date has fully passed (`DueDate` before 00:00 UTC today, so never on the due date itself) and writes an outbox row → `OutboxRelayService` (every `Kafka:OutboxRelayIntervalSeconds`, default 15s) publishes it to the `invoice-overdue` Kafka topic → `OverdueNotificationConsumer` consumes it and records a `Pending` `Notification` (it sends nothing) → `OverdueReminderDispatcher` (every `Reminders:DispatchIntervalSeconds`, default 15s) emails it, retrying a failure 1 min, 5 min, 30 min and 2 h later (five attempts in all). |
+| Automatic overdue reminder | `OverdueInvoiceScannerService` (every `Kafka:OverdueScanIntervalMinutes`, default 15 min) flags, in batches of 100, `Unpaid`, non-archived invoices whose due date has fully passed (`DueDate` before 00:00 UTC today, so never on the due date itself) and writes an outbox row → `OutboxRelayService` (every `Kafka:OutboxRelayIntervalSeconds`, default 15s) publishes it to the `invoice-overdue` Kafka topic (a failed publish is retried after 15 s, doubling up to 1 h, and is never dropped) → `OverdueNotificationConsumer` consumes it and records a `Pending` `Notification` (it sends nothing) → `OverdueReminderDispatcher` (every `Reminders:DispatchIntervalSeconds`, default 15s) emails it, retrying a failure 1 min, 5 min, 30 min and 2 h later (five attempts in all). |
 
 ### Local default: no real email is sent unless you configure a Resend key
 
@@ -184,7 +184,9 @@ GET /api/notifications?invoiceId={id}
 docker exec -it invoicetracker-postgres psql -U invoicetracker -d invoicetracker \
   -c "SELECT \"Id\", \"Type\", \"OccurredAt\", \"ProcessedAt\" FROM \"OutboxMessages\" ORDER BY \"OccurredAt\" DESC LIMIT 5;"
 ```
-A non-null `ProcessedAt` confirms `OutboxRelayService` successfully published that row to Kafka (this is the one step with no dedicated success log line, so this query is the only direct confirmation of it).
+A non-null `ProcessedAt` confirms `OutboxRelayService` successfully published that row to Kafka (this is the one step with no dedicated success log line, so this query is the only direct confirmation of it). A row still unpublished after a failure has its `AttemptCount` and `NextAttemptAt` columns set.
+
+The API creates the topic itself at startup (`Kafka:OverdueTopicPartitions`, default 3). Until that succeeds, nothing is published or consumed, and `Could not provision Kafka topic` appears in the log every 5 seconds.
 
 ```bash
 docker exec -it invoicetracker-postgres psql -U invoicetracker -d invoicetracker \
@@ -255,6 +257,12 @@ dotnet ef migrations script --idempotent --project ../InvoiceTracker.Infrastruct
 
 ## Deployment
 
+**Behind a reverse proxy** the API honours `X-Forwarded-For` and `X-Forwarded-Proto` only from the networks in `ForwardedHeaders:KnownNetworks` (CIDR, empty by default, which ignores the headers). `docker-compose.prod.yml` sets the Docker private ranges, so auth rate limiting sees each client's own address rather than Caddy's.
+
+**Multiple API instances** may share one database and broker: background work is claimed with `FOR UPDATE SKIP LOCKED`, and Data Protection keys (password-reset tokens) are stored in PostgreSQL. The live deployment runs one instance.
+
+**Apply migrations before rolling out a new image** (see [Database migrations](#database-migrations)).
+
 **Frontend** deploys via Vercel's own git integration — every push to `main` triggers a new production build automatically (root directory `frontend/`, framework Vite). `VITE_API_BASE_URL` is a Vercel project environment variable pointing at the live API.
 
 **Backend** builds via GitHub Actions (`.github/workflows/backend-ci.yml`): every push to `main` that touches `backend/**` runs the full test suite, then builds and pushes `ghcr.io/emilioc2/invoice-tracker-api:latest` (tagged with both `latest` and the commit SHA — image pushes are gated to pushes on `main`, never PRs, since a PR's `GITHUB_TOKEN` has no `packages:write` scope). The image is then pulled and run on a single AWS EC2 `t3.micro` via `docker-compose.prod.yml`, which defines all four services together — Postgres, Kafka, the API, and a Caddy reverse proxy that terminates HTTPS. Rolling out a new image on the instance today is a manual `docker compose pull && docker compose up -d` — there is no auto-deploy webhook from GHCR to the EC2 instance.
@@ -285,6 +293,9 @@ The frontend has no custom GitHub Actions workflow — Vercel's own git integrat
 - **Centralized status transitions (`TransitionTo`)** — `Invoice`, `Client`, and `UserBusinessMembership` each guard their own status changes through a single domain method rather than letting every caller re-implement "is this transition legal," so the transition rules live in exactly one place per entity.
 - **Soft delete via `Status`/`ArchivedAt`, never a hard delete** — a removed client or archived invoice simply stops appearing in default list views; the row (and its history) is never destroyed.
 - **Per-business invoice numbering under concurrency** — `INV-0001`, `INV-0002`, etc., scoped per business, generated via an atomic `INSERT ... ON CONFLICT DO UPDATE` upsert on `BusinessInvoiceCounter` (deliberately not explicit row-locking, and not a native Postgres sequence, which would mean dynamically running `CREATE SEQUENCE` for every business created at runtime).
+- **Row claims for multiple instances** — the overdue scanner and outbox relay lock the rows they work on with `FOR UPDATE SKIP LOCKED`, so two instances do not flag the same invoice or publish the same outbox row at once. Publishing remains at-least-once.
+- **Shared Data Protection keys** — kept in PostgreSQL so a password-reset token works on any instance and survives a redeploy. They are not encrypted at rest, and tokens issued before this change stop working when it is deployed.
+- **Forwarded headers only from trusted networks** — otherwise any client could choose the IP address it is rate-limited as.
 - **Idempotent Kafka consumption via `SourceEventId`** — the consumer records at most one `Notification` per event (unique `SourceEventId`) and commits the offset only once that is saved; if saving fails it seeks back and tries the same message again.
 - **Database-driven reminder retry, not Kafka redelivery** — an uncommitted offset is not redelivered to a running consumer, and a later commit skips past it, so delivery and retry belong to `OverdueReminderDispatcher`. It claims due rows with `FOR UPDATE SKIP LOCKED` and commits the claim before sending.
 - **Duplicate-send protection via the Resend `Idempotency-Key`** — every attempt for a reminder to the same recipient reuses one key, so a retry after a crash does not send twice. Resend keeps keys for 24 hours, so this does not cover a retry made after a longer outage.
@@ -300,6 +311,7 @@ The first five tie back to `source_documents/requirements.md`'s explicit out-of-
 - No reporting/analytics beyond the basic dashboard summary (outstanding total, overdue count, status breakdown).
 - Swagger/OpenAPI is only reachable locally, not on the live deployment (see [API documentation](#api-documentation)).
 - Rolling out a new backend image to the live EC2 instance is a manual step today, not an automated deploy hook.
+- Auth rate limiting is counted in memory per instance, so several instances multiply the limit and a restart resets it.
 - The EC2 instance's public IP (and therefore the `nip.io` hostname it's built on) isn't static — if the instance is ever stopped/restarted without an Elastic IP attached, the live API address would change and both Vercel's env var and Caddy's hostname would need updating.
 
 ## Folder structure

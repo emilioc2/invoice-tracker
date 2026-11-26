@@ -53,6 +53,24 @@ public interface IApplicationDbContext
     Task<int> GetNextInvoiceNumberAsync(Guid businessId, CancellationToken cancellationToken = default);
 
     /// <summary>
+    /// Locks and returns up to <paramref name="batchSize"/> unarchived Unpaid invoices, across all
+    /// businesses, due before <paramref name="dueBefore"/>. Rows locked by another transaction are
+    /// skipped rather than waited on. Must be called inside a transaction, which holds the locks.
+    /// The results are tracked and carry their concurrency token.
+    /// </summary>
+    Task<List<Invoice>> ClaimOverdueInvoicesAsync(
+        DateTime dueBefore, int batchSize, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Locks and returns up to <paramref name="batchSize"/> unpublished outbox messages that are due
+    /// an attempt at <paramref name="now"/>, oldest first. Rows locked by another transaction are
+    /// skipped rather than waited on. Must be called inside a transaction, which holds the locks.
+    /// The results are tracked.
+    /// </summary>
+    Task<List<OutboxMessage>> ClaimOutboxMessagesAsync(
+        DateTime now, int batchSize, CancellationToken cancellationToken = default);
+
+    /// <summary>
     /// Atomically claims the overdue reminder that has been due longest, or returns null if none is
     /// due. Claiming sets the row to Pending, leases it until <paramref name="leaseUntil"/> and
     /// increments its attempt count. Concurrent callers never receive the same row, and a row

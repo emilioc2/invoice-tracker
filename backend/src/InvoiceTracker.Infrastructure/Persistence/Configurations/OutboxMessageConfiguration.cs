@@ -22,6 +22,10 @@ public class OutboxMessageConfiguration : IEntityTypeConfiguration<OutboxMessage
         builder.Property(m => m.OccurredAt)
             .IsRequired();
 
+        builder.Property(m => m.AttemptCount)
+            .IsRequired()
+            .HasDefaultValue(0);
+
         // Hit by OutboxRelayService's polling query every tick.
         builder.HasIndex(m => m.ProcessedAt);
     }

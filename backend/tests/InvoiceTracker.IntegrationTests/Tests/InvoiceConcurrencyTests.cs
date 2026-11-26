@@ -212,39 +212,41 @@ public class InvoiceConcurrencyTests : IntegrationTestBase
         (await db.OutboxMessages.Select(m => m.Payload).ToListAsync()).Count(p => p.Contains(id.ToString())));
 
     [Fact]
-    public async Task Scanner_LosingToMarkPaid_RetriesAndFlagsOnlyTheStillEligibleInvoice()
+    public async Task Scanner_ConflictingBatch_CommitsNothingFromThatAttempt_AndTheRetryFlagsOnce()
     {
         // A clock far in the past keeps the cross-business scan away from other tests' invoices.
         var setup = await CreateSetupAsync();
-        var paid = await CreateSentAsync(setup, "1990-06-01");
-        var stillOwed = await CreateSentAsync(setup, "1990-06-01");
+        var first = await CreateSentAsync(setup, "1990-06-01");
+        var second = await CreateSentAsync(setup, "1990-06-01");
+        var conflicts = 0;
 
-        InvoiceStatus? stillOwedStatusBeforeRetrySave = null;
+        InvoiceStatus? statusBeforeRetrySave = null;
         int? outboxCountBeforeRetrySave = null;
         IDisposable? retryProbe = null;
-        using var competing = Factory.CompetingWrites.BeforeNextSaveOf(paid, async () =>
+        using (Factory.CompetingWrites.ConflictAfterSaveOf(first, everySave: false, () =>
+               {
+                   conflicts++;
+                   // Armed once the failing save is under way, so it fires on the retry's save.
+                   retryProbe = Factory.CompetingWrites.BeforeNextSaveOf(second, async () =>
+                   {
+                       statusBeforeRetrySave = await StatusOfAsync(second);
+                       outboxCountBeforeRetrySave = await OutboxCountForAsync(second);
+                   });
+               }))
         {
-            await PostOkAsync(setup, $"/api/invoices/{paid}/mark-paid");
+            await ScanAsync(1990);
+        }
 
-            // The retry no longer selects the paid invoice, so watch the other one's next save.
-            retryProbe = Factory.CompetingWrites.BeforeNextSaveOf(stillOwed, async () =>
-            {
-                stillOwedStatusBeforeRetrySave = await StatusOfAsync(stillOwed);
-                outboxCountBeforeRetrySave = await OutboxCountForAsync(stillOwed);
-            });
-        });
-
-        await ScanAsync(1990);
         retryProbe?.Dispose();
 
-        (await StatusOfAsync(paid)).Should().Be(InvoiceStatus.Paid);
-        (await OutboxCountForAsync(paid)).Should().Be(0);
-        (await StatusOfAsync(stillOwed)).Should().Be(InvoiceStatus.Overdue);
-        (await OutboxCountForAsync(stillOwed)).Should().Be(1);
-
-        // Nothing from the conflicting attempt had been committed when the retry went to save.
-        stillOwedStatusBeforeRetrySave.Should().Be(InvoiceStatus.Unpaid);
+        conflicts.Should().Be(1);
+        statusBeforeRetrySave.Should().Be(InvoiceStatus.Unpaid);
         outboxCountBeforeRetrySave.Should().Be(0);
+        foreach (var id in new[] { first, second })
+        {
+            (await StatusOfAsync(id)).Should().Be(InvoiceStatus.Overdue);
+            (await OutboxCountForAsync(id)).Should().Be(1);
+        }
     }
 
     [Fact]
@@ -255,14 +257,7 @@ public class InvoiceConcurrencyTests : IntegrationTestBase
         var bystander = await CreateSentAsync(setup, "1980-06-01");
         var attempts = 0;
 
-        using (Factory.CompetingWrites.BeforeEverySaveOf(contested, async () =>
-               {
-                   attempts++;
-                   // Touches the row (new xmin) while leaving it eligible for the next attempt.
-                   await QueryAsync(db => db.Invoices
-                       .Where(i => i.Id == contested)
-                       .ExecuteUpdateAsync(s => s.SetProperty(i => i.Notes, $"touched {attempts}")));
-               }))
+        using (Factory.CompetingWrites.ConflictAfterSaveOf(contested, everySave: true, () => attempts++))
         {
             await ScanAsync(1980);
         }
@@ -279,5 +274,42 @@ public class InvoiceConcurrencyTests : IntegrationTestBase
         (await StatusOfAsync(contested)).Should().Be(InvoiceStatus.Overdue);
         (await OutboxCountForAsync(contested)).Should().Be(1);
         (await OutboxCountForAsync(bystander)).Should().Be(1);
+    }
+
+    [Fact]
+    public async Task WriteToAnInvoiceTheScannerHasClaimed_WaitsForTheBatch_ThenReturns409()
+    {
+        var setup = await CreateSetupAsync();
+        var id = await CreateSentAsync(setup, "1960-06-01");
+        Task<HttpResponseMessage>? markPaid = null;
+
+        using (Factory.CompetingWrites.BeforeNextSaveOf(id, async () =>
+               {
+                   // Not awaited: it cannot finish until the scanner commits.
+                   markPaid = setup.Http.PostAsync($"/api/invoices/{id}/mark-paid", null);
+                   await WaitForABlockedWriteAsync();
+                   markPaid.IsCompleted.Should().BeFalse();
+               }))
+        {
+            await ScanAsync(1960);
+        }
+
+        await AssertConflictAsync(await markPaid!.WaitAsync(TimeSpan.FromSeconds(20)));
+        (await StatusOfAsync(id)).Should().Be(InvoiceStatus.Overdue);
+        (await OutboxCountForAsync(id)).Should().Be(1);
+    }
+
+    private async Task WaitForABlockedWriteAsync()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        while (await QueryAsync(db => db.Database
+                   .SqlQuery<int>($"""
+                       SELECT count(*)::int AS "Value" FROM pg_stat_activity
+                       WHERE datname = current_database() AND wait_event_type = 'Lock'
+                       """)
+                   .SingleAsync()) == 0)
+        {
+            await Task.Delay(20, timeout.Token);
+        }
     }
 }

@@ -71,6 +71,10 @@ services:
       - .env.prod
     environment:
       Kafka__BootstrapServers: "kafka:29092"
+      # Trust X-Forwarded-For/-Proto from the Docker private ranges: the api publishes no host port,
+      # so only containers on this network (Caddy) can reach it.
+      ForwardedHeaders__KnownNetworks__0: "172.16.0.0/12"
+      ForwardedHeaders__KnownNetworks__1: "192.168.0.0/16"
     depends_on:
       postgres:
         condition: service_healthy

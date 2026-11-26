@@ -47,9 +47,10 @@ Two writers (two users, or a user and the overdue background job) can read the s
 - If an update, send, mark-paid, cancel, or archive request loses such a conflict, then the system shall change nothing, including the invoice's line items.
 - If an update, send, mark-paid, cancel, or archive request loses such a conflict, then the system shall return `409 Conflict` with a human-readable `title` that tells the user the invoice was changed and to review it and retry.
 - If a send request loses such a conflict, then the system shall not send the invoice email.
-- If the overdue background job's save conflicts, then the system shall commit nothing from that pass: no status changes and no outbox rows.
-- When the overdue background job's save conflicts, the system shall re-read the eligible invoices and retry with their fresh state, up to a bounded number of retries.
-- If every retry conflicts, then the system shall leave the work to the next scheduled pass.
+- While the overdue background job holds an invoice it has claimed, the system shall make other writes to that invoice wait until the job commits, after which a write based on the earlier read loses the conflict.
+- If the overdue background job's save conflicts, then the system shall commit nothing from that batch: no status changes and no outbox rows. Batches already committed remain.
+- When the overdue background job's save conflicts, the system shall re-read the eligible invoices and retry the batch with their fresh state, up to a bounded number of retries.
+- If every retry conflicts, then the system shall leave the remaining work to the next scheduled pass.
 - When the frontend receives `409` from an invoice action or edit, the system shall show the returned message and refetch the invoice.
 
 ### Permissions
@@ -153,6 +154,50 @@ Receiving an overdue event and delivering its reminder are separate steps. Recei
 - **Known limit:** `Pending` and `Failed` reminder rows that existed before this behaviour was introduced are left as they are. They have no `NextAttemptAt` and are never retried automatically, and a redelivery of their event changes nothing.
 - This behaviour adds no API or UI change.
 
+## Running more than one API instance
+
+Several API instances may run against the same database and Kafka broker without doing the same background work twice or rejecting each other's tokens. The live deployment remains a single instance. See `architecture.md`'s pipeline sections and "Running multiple API instances and behind a proxy".
+
+**Flagging overdue invoices**
+
+- When the overdue background job runs, the system shall claim eligible invoices in batches of at most 100, skipping invoices locked by another transaction, until no claimable invoice remains.
+- While multiple API instances are running, the system shall flag each eligible invoice `Overdue` only once and shall queue only one overdue event for that transition.
+
+**Publishing events**
+
+- When the system publishes queued events, the system shall claim eligible events oldest first, in batches of at most 20 with one transaction per batch, skipping events claimed by another instance, until no eligible event remains.
+- The system shall treat an unprocessed event as eligible when its `NextAttemptAt` is empty or not in the future.
+- The system shall publish events to the topic configured by `Kafka:OverdueTopic`.
+- When the broker acknowledges an event, the system shall mark it processed.
+- If publishing an event fails, including when no acknowledgement arrives within 10 seconds, then the system shall leave it unprocessed, increment its `AttemptCount`, set `NextAttemptAt` to the current time plus the lesser of 15 seconds × 2^(`AttemptCount` − 1) and 1 hour, and continue with the next event.
+- The system shall retry a failed event without an attempt limit.
+- While a failed event is waiting for its next attempt, the system shall continue to publish other eligible events.
+- If 3 consecutive publishes fail, then the system shall stop publishing until the next scheduled run.
+- The system shall require acknowledgement from all in-sync replicas and shall publish with an idempotent producer.
+- The system shall deliver each queued event at least once. An event may be delivered more than once; the receiving step records only one `Notification` per event.
+
+**Kafka topic**
+
+- When the system starts, the system shall create the configured overdue topic (`Kafka:OverdueTopic`, default `invoice-overdue`) if it does not exist, with the configured partition count (`Kafka:OverdueTopicPartitions`, default 3) and replication factor 1.
+- If the topic exists with fewer partitions than configured, then the system shall increase them to the configured count.
+- The system shall not publish or consume events until the topic is ready.
+- If Kafka is unavailable at startup, then the system shall keep the API running and retry the topic setup.
+
+**Password-reset tokens**
+
+- The system shall store the keys that protect password-reset tokens in PostgreSQL under a fixed application name.
+- When a valid, unexpired reset token is submitted to any instance, including after a restart or redeploy, the system shall accept it.
+- **Known limit:** these keys are stored unencrypted at rest.
+
+**Client address and protocol behind a proxy**
+
+- When a request arrives from a network listed in `ForwardedHeaders:KnownNetworks`, the system shall take the client IP address and protocol from the forwarded headers, before applying rate limiting.
+- If a request arrives from any other address, then the system shall ignore its forwarded headers.
+- While `ForwardedHeaders:KnownNetworks` is empty (the default), the system shall ignore all forwarded headers.
+- The production deployment shall trust the Docker private network ranges `172.16.0.0/12` and `192.168.0.0/16`, since the API is reachable only through the reverse proxy there.
+
+**Known limit — auth rate limiting:** each instance counts auth requests in its own memory, so the effective limit grows with the number of instances and resets on restart. A shared (distributed) limiter is out of scope.
+
 ## In scope
 
 - Business + Owner registration/login; Owner-created, Owner-deactivated, and Owner-reactivated Staff memberships (an Owner can never deactivate their own membership in that business); JWT auth, scoped to one active business per token; a business-selector screen at login when one identity's credentials match more than one active membership, and an explicit switch-business action afterward — see "Multi-business membership"; self-service forgot-password/reset flow; forced password-change flow for temp-password logins (distinct from the self-service flow, mid-session with a known current password)
@@ -163,6 +208,7 @@ Receiving an overdue event and delivering its reminder are separate steps. Recei
 - Invoice email delivery on Send (PDF attachment + invoice details in body), with a manual Resend capability for any invoice past `Draft`; delivery outcome (`Sent`/`Failed`) tracked per attempt via `Notification` records and reported separately from the Send/Resend action's own (always-independent) success
 - Business-wide default payment details (`Business.PaymentDetails`), viewable/editable by any authenticated business member (Owner or Staff) via a new settings screen; a per-invoice `PaymentDetails` override, snapshotted from the business's current default at invoice creation (or set explicitly), editable only while the invoice is `Draft`, and shown to the client on the invoice PDF and in the Send/Resend/overdue-reminder email bodies when present
 - Notifications list view
+- Safe operation of more than one API instance (row claiming for the overdue scan and event publishing, application-managed Kafka topic, shared password-reset keys, trusted forwarded headers) — see "Running more than one API instance"
 - Invoice list with filtering (status, client, date range) + dashboard summary (outstanding total, overdue count, etc.)
 - Responsive mobile support — a single breakpoint (~768px): below it, a collapsible hamburger/drawer navigation replaces the desktop header nav, and list views (Clients/Invoices/Users/Notifications) render as cards instead of tables; forms and dialogs get touch-target sizing (44×44px minimum). Tablet-width screens inherit the unchanged desktop layout — no dedicated intermediate tablet treatment.
 - PDF export of an invoice
@@ -182,4 +228,4 @@ Receiving an overdue event and delivering its reminder are separate steps. Recei
 - Actual live Kubernetes cluster deployment (manifests only)
 - Advanced reporting/analytics beyond the basic dashboard summary
 - Detecting that an edit form was opened before another user's already-saved change (the client supplies no invoice version) — see "Concurrent changes to an invoice"
-- Claiming invoice rows so that multiple API instances can divide the overdue scan (a later step). Claiming of due reminders for delivery is in scope — see "Overdue reminder delivery and retry"
+- Distributed (cross-instance) rate limiting, encryption at rest of the password-reset protection keys, and running more than one replica in the Kubernetes manifests or the live deployment — see "Running more than one API instance"

@@ -364,6 +364,7 @@ public class ReminderDispatchTests : IntegrationTestBase, IAsyncLifetime
         var consumer = new OverdueNotificationConsumer(
             services.GetRequiredService<IServiceScopeFactory>(),
             Options.Create(new KafkaSettings()),
+            new OverdueTopicReadiness(),
             NullLogger<OverdueNotificationConsumer>.Instance);
 
         await InvokePrivateAsync(consumer, "IngestAsync", payload, CancellationToken.None);

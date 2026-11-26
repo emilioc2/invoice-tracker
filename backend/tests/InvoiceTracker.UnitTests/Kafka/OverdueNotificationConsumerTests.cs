@@ -94,7 +94,7 @@ public class OverdueNotificationConsumerTests
     private Task HandleAsync(ConsumeResult<string, string> message)
     {
         var consumer = new OverdueNotificationConsumer(
-            _scopeFactory, Options.Create(new KafkaSettings()), NullLogger<OverdueNotificationConsumer>.Instance);
+            _scopeFactory, Options.Create(new KafkaSettings()), new OverdueTopicReadiness(), NullLogger<OverdueNotificationConsumer>.Instance);
         return PrivateMethodInvoker.InvokeAsync(consumer, "HandleMessageAsync", _kafka, message, CancellationToken.None);
     }
 

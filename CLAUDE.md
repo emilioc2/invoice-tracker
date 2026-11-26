@@ -27,10 +27,11 @@ These are authoritative. If this file conflicts with them, they win; update this
 - **Edit lock:** invoices are editable only while `Draft`. `IssueDate` is set when sent and never edited.
 - **Soft delete:** never hard-delete. Invoices use `ArchivedAt`; clients use `Status = Removed`.
 - **Users:** the Owner (shown as "Admin" in the UI) can deactivate and reactivate Staff memberships, never their own. One Owner per business.
-- **Concurrency:** `Invoice` uses Postgres `xmin` as a shadow concurrency token; a losing write returns `409` and the UI refetches. The scanner retries a conflicting pass up to 3 times. Open question: after a `409`, saving the edit form again overwrites the other change.
+- **Concurrency:** `Invoice` uses Postgres `xmin` as a shadow concurrency token; a losing write returns `409` and the UI refetches. The scanner retries a conflicting batch up to 3 times. Open question: after a `409`, saving the edit form again overwrites the other change.
 - **Outbox:** never publish to Kafka in the method that changes business data; write an `OutboxMessage` in the same transaction.
 - **Overdue reminders:** the Kafka consumer only records the `Notification` (`Pending`) and commits. `OverdueReminderDispatcher` claims rows (`FOR UPDATE SKIP LOCKED`), commits the claim before sending, makes up to 5 attempts with backoff and sends a Resend `Idempotency-Key`. Never re-send a `Sent` row; send nothing if the invoice is archived or no longer `Overdue`. Kafka does not redeliver uncommitted offsets to a running consumer, so never rely on that for retries.
 - **Invoice numbers:** per business (`INV-0001`), from a locked `BusinessInvoiceCounter` row.
+- **Multiple instances:** the scanner and outbox relay claim rows with `FOR UPDATE SKIP LOCKED`; the app creates the Kafka topic itself; Data Protection keys live in Postgres; forwarded headers are honoured only from `ForwardedHeaders:KnownNetworks`. Auth rate limiting is still per instance.
 
 ## Running and testing
 
@@ -67,11 +68,10 @@ One roadmap step at a time, in this order. Don't bundle steps.
 
 ## Roadmap (agreed with the owner)
 
-Done: cancel Overdue invoices; no reminder for cancelled, paid or archived invoices; Overdue only after the due date passes; concurrency control on `Invoice` (step 3); reminder retry (step 4).
+Done: cancel Overdue invoices; no reminder for cancelled, paid or archived invoices; Overdue only after the due date passes; concurrency control on `Invoice` (step 3); reminder retry (step 4); running multiple API instances (step 5).
 
 Next, in order (numbers match the full plan):
 
-5. **Multiple instances:** scanner and relay claim rows with `FOR UPDATE SKIP LOCKED`; create the topic with several partitions; share Data Protection keys; handle forwarded headers for rate limiting.
 6. **Account lockout:** login currently skips Identity lockout.
 8. **Partial payments** (before 7): payment ledger; new `PartiallyPaid` status plus badge, with `Overdue` taking priority; reminders and dashboard use the balance due; any member records payments, only the Owner voids them (which is how a Paid invoice is reverted); cancel blocked while payments exist.
 7. **Token storage** (last): short-lived access token in memory, rotating refresh token in an HttpOnly cookie, assuming a custom domain. Must work locally on `localhost`. **May be merged and pushed but must not be deployed until the domain exists:** first disable Vercel auto-deploy and pin the server to an earlier image tag.

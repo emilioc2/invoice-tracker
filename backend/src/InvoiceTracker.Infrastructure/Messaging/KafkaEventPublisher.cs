@@ -17,13 +17,18 @@ public class KafkaEventPublisher : IEventPublisher, IAsyncDisposable
 
     public KafkaEventPublisher(IOptions<KafkaSettings> options)
     {
-        var config = new ProducerConfig
-        {
-            BootstrapServers = options.Value.BootstrapServers
-        };
-
-        _producer = new ProducerBuilder<string, string>(config).Build();
+        _producer = new ProducerBuilder<string, string>(BuildConfig(options.Value)).Build();
     }
+
+    // Idempotence only removes duplicates from the producer's own retries; a publish not acknowledged
+    // within the timeout counts as failed and is retried by the relay.
+    public static ProducerConfig BuildConfig(KafkaSettings settings) => new()
+    {
+        BootstrapServers = settings.BootstrapServers,
+        EnableIdempotence = true,
+        Acks = Acks.All,
+        MessageTimeoutMs = 10000
+    };
 
     public async Task PublishAsync(string topic, string key, string payload, CancellationToken cancellationToken = default)
     {

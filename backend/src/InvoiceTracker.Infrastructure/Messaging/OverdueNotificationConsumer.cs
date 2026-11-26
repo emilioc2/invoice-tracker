@@ -30,24 +30,29 @@ public class OverdueNotificationConsumer : BackgroundService
 
     private readonly IServiceScopeFactory _scopeFactory;
     private readonly KafkaSettings _settings;
+    private readonly OverdueTopicReadiness _topicReadiness;
     private readonly ILogger<OverdueNotificationConsumer> _logger;
 
     public OverdueNotificationConsumer(
         IServiceScopeFactory scopeFactory,
         IOptions<KafkaSettings> settings,
+        OverdueTopicReadiness topicReadiness,
         ILogger<OverdueNotificationConsumer> logger)
     {
         _scopeFactory = scopeFactory;
         _settings = settings.Value;
+        _topicReadiness = topicReadiness;
         _logger = logger;
     }
 
-    protected override Task ExecuteAsync(CancellationToken stoppingToken)
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        await _topicReadiness.WaitAsync(stoppingToken);
+
         // Confluent.Kafka's Consume() is a blocking synchronous call with no async overload, so
         // it needs to run on its own thread-pool thread rather than directly on the async
         // ExecuteAsync continuation.
-        return Task.Run(() => ConsumeLoop(stoppingToken), stoppingToken);
+        await Task.Run(() => ConsumeLoop(stoppingToken), stoppingToken);
     }
 
     private void ConsumeLoop(CancellationToken stoppingToken)
