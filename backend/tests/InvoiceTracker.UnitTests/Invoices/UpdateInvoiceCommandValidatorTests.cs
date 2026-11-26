@@ -121,7 +121,7 @@ public class UpdateInvoiceCommandValidatorTests
     [InlineData("0.01")]
     [InlineData("1.25")]
     [InlineData("1.500")]
-    [InlineData("1234567.8900000")]
+    [InlineData("123456.8900000")]
     public void QuantityAndUnitPriceWithAtMostTwoDecimals_AreAccepted(string value)
     {
         var command = MakeValidCommand() with

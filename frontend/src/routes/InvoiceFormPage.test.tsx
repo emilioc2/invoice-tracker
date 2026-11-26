@@ -360,6 +360,166 @@ describe("InvoiceFormPage — input precision", () => {
   });
 });
 
+describe("InvoiceFormPage — maximum values", () => {
+  const totalMessage = "Invoice total can be at most 999,999,999,999.99.";
+
+  beforeEach(() => {
+    seedAuthenticatedSession();
+    server.use(http.get("*/api/clients", () => HttpResponse.json(CLIENTS_RESPONSE)));
+    server.use(http.get("*/api/business", () => HttpResponse.json(BUSINESS_PROFILE)));
+  });
+
+  async function fillForm(quantity: string, unitPrice: string, taxRate = "0", response?: Response) {
+    const bodies: Array<Record<string, unknown>> = [];
+    server.use(
+      http.post("*/api/invoices", async ({ request }) => {
+        bodies.push((await request.json()) as Record<string, unknown>);
+        return response ?? HttpResponse.json(CREATED_INVOICE, { status: 201 });
+      }),
+    );
+    const user = userEvent.setup();
+    renderInvoiceFormPage();
+    await selectClient(user);
+    fireEvent.change(screen.getByLabelText(/due date/i), { target: { value: "2026-02-01" } });
+    await user.type(screen.getByLabelText(/description/i), "Consulting services");
+    const change = (label: RegExp, value: string) =>
+      fireEvent.change(screen.getByLabelText(label), { target: { value } });
+    change(/quantity/i, quantity);
+    change(/unit price/i, unitPrice);
+    change(/tax rate/i, taxRate);
+    const submit = () => user.click(screen.getByRole("button", { name: /create invoice/i }));
+    return { bodies, submit, change, user };
+  }
+
+  it.each([
+    ["1000000.01", "1", "Quantity can be at most 1,000,000."],
+    ["1e308", "1", "Quantity can be at most 1,000,000."],
+    ["1", "1000000000.01", "Unit price can be at most 1,000,000,000."],
+    ["1", "1e308", "Unit price can be at most 1,000,000,000."],
+  ])("blocks quantity %s, unit price %s", async (quantity, unitPrice, message) => {
+    const { bodies, submit } = await fillForm(quantity, unitPrice);
+    await submit();
+
+    expect(await screen.findByText(message)).toBeInTheDocument();
+    expect(screen.queryByText(totalMessage)).not.toBeInTheDocument();
+    expect(bodies).toHaveLength(0);
+  });
+
+  it.each([
+    ["1000000", "1000000", "0"],
+    // 999,999,999,999.99 before tax is fine; 0.0001% of tax puts it over.
+    ["999.99", "1000000000", "0.0011"],
+  ])("blocks a total above the maximum (%s x %s, tax %s%%)", async (quantity, unitPrice, tax) => {
+    const { bodies, submit } = await fillForm(quantity, unitPrice, tax);
+    await submit();
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(totalMessage);
+    expect(screen.getAllByText(totalMessage)).toHaveLength(1);
+    expect(bodies).toHaveLength(0);
+  });
+
+  it("blocks a total that is only too large as a sum of lines", async () => {
+    const { bodies, submit, change, user } = await fillForm("500", "1000000000");
+    await user.click(screen.getByRole("button", { name: /add line item/i }));
+    fireEvent.change(document.getElementById("line-item-1-description")!, {
+      target: { value: "More" },
+    });
+    change(/^quantity$/i, "500");
+    for (const [field, value] of [["quantity", "500"], ["unitPrice", "1000000000"]]) {
+      fireEvent.change(document.getElementById(`line-item-1-${field}`)!, { target: { value } });
+    }
+    await submit();
+
+    expect(await screen.findByText(totalMessage)).toBeInTheDocument();
+    expect(bodies).toHaveLength(0);
+  });
+
+  it.each([
+    ["1000000", "1", "0"],
+    ["1", "1000000000", "0"],
+    ["1000", "999999999.99", "0"],
+  ])("submits %s x %s at the maximums", async (quantity, unitPrice, tax) => {
+    const { bodies, submit } = await fillForm(quantity, unitPrice, tax);
+    await submit();
+
+    await waitFor(() => expect(bodies).toHaveLength(1));
+  });
+
+  it("submits a total of exactly 999,999,999,999.99", async () => {
+    const { bodies, submit, user } = await fillForm("999.99", "1000000000");
+    await user.click(screen.getByRole("button", { name: /add line item/i }));
+    const second = { description: "Rest", quantity: "1", unitPrice: "9999999.99" };
+    for (const [field, value] of Object.entries(second)) {
+      fireEvent.change(document.getElementById(`line-item-1-${field}`)!, { target: { value } });
+    }
+    expect(screen.getByText("Total").nextSibling?.textContent?.replace(/\s/g, " ")).toBe(
+      money(999_999_999_999.99),
+    );
+    await submit();
+
+    await waitFor(() => expect(bodies).toHaveLength(1));
+  });
+
+  it.each([
+    [/quantity/i, "1"],
+    [/unit price/i, "1"],
+  ])("clears the total error once %s is lowered", async (label, value) => {
+    const { bodies, submit, change } = await fillForm("1000000", "1000000");
+    await submit();
+    expect(await screen.findByText(totalMessage)).toBeInTheDocument();
+
+    change(label, value);
+    await waitFor(() => expect(screen.queryByText(totalMessage)).not.toBeInTheDocument());
+
+    await submit();
+    await waitFor(() => expect(bodies).toHaveLength(1));
+  });
+
+  it("clears the total error once the tax rate is lowered", async () => {
+    const { submit, change } = await fillForm("999.99", "1000000000", "1");
+    await submit();
+    expect(await screen.findByText(totalMessage)).toBeInTheDocument();
+
+    change(/tax rate/i, "0");
+    await waitFor(() => expect(screen.queryByText(totalMessage)).not.toBeInTheDocument());
+  });
+
+  it("shows a server error keyed LineItems with the line items, and clears it on a change", async () => {
+    const serverMessage = "The invoice total is too large.";
+    const { submit, change } = await fillForm(
+      "1",
+      "10",
+      "0",
+      HttpResponse.json(
+        { title: "Validation failed.", errors: { LineItems: [serverMessage] } },
+        { status: 400 },
+      ),
+    );
+    await submit();
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(serverMessage);
+    // Still there after the form has settled.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(screen.getByText(serverMessage)).toBeInTheDocument();
+
+    change(/quantity/i, "2");
+    await waitFor(() => expect(screen.queryByText(serverMessage)).not.toBeInTheDocument());
+  });
+
+  it.each(["1e308", "1.7976931348623157e308", "5e-324", "1e309", "-1e308"])(
+    "keeps previewing without throwing on %s in every number field",
+    async (value) => {
+      const { bodies, submit } = await fillForm(value, value, value);
+      expect(screen.getByText("Total")).toBeInTheDocument();
+      expect(document.body.textContent).not.toContain("NaN");
+      await submit();
+
+      expect(screen.getByLabelText(/quantity/i)).toHaveAttribute("aria-invalid", "true");
+      expect(bodies).toHaveLength(0);
+    },
+  );
+});
+
 describe("InvoiceFormPage — 409 conflict on save", () => {
   const title = "This invoice was changed. Review it and try again.";
   const draft: Invoice = { ...CREATED_INVOICE, notes: "Original notes" };

@@ -31,5 +31,7 @@ public class UpdateInvoiceCommandValidator : AbstractValidator<UpdateInvoiceComm
             .WithMessage("At least one line item is required.");
 
         RuleForEach(x => x.LineItems).SetValidator(new InvoiceLineItemRequestValidator());
+
+        this.InvoiceTotalRules(x => x.LineItems, x => x.TaxRate);
     }
 }

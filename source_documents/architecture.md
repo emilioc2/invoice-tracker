@@ -297,7 +297,9 @@ Implements `requirements.md`'s "Invoice amounts and precision".
 
 **API validation.** `InvoiceLineItemRequestValidator` (used by create and update) rejects a `Quantity` or `UnitPrice` for which `value != Math.Round(value, 2)`. `CreateInvoiceCommandValidator` and `UpdateInvoiceCommandValidator` reject a `TaxRate` for which `value != Math.Round(value, 6)`, in addition to the existing 0 to 1 range; the two share this rule through `RuleBuilderExtensions`. Failures use the existing validation error shape, keyed `TaxRate`, `LineItems[i].Quantity` and `LineItems[i].UnitPrice`. Because no accepted value is rounded on save, the handlers compute totals from exactly the values that are stored.
 
-**Form.** `invoiceSchema` applies the same limits to the parsed numbers (`quantity` and `unitPrice` at most 2 decimals, `taxRatePercent` at most 4), counted without floating-point arithmetic such as `x * 100 % 1`.
+**Maximum values.** All maximums are inclusive: `Quantity` 1,000,000; `UnitPrice` 1,000,000,000; invoice `Total` (including tax) 999,999,999,999.99. `InvoiceLineItemRequestValidator` enforces the two field maximums. `CreateInvoiceCommandValidator` and `UpdateInvoiceCommandValidator` enforce the total maximum through one shared rule in `RuleBuilderExtensions`, computing the total with `InvoiceTotalsCalculator` so that it equals the value that would be stored. The total rule runs only when every line item and the tax rate have passed their own range checks; otherwise multiplying unbounded values could throw `OverflowException` and return `500`. Field failures are keyed `LineItems[i].Quantity` and `LineItems[i].UnitPrice`; the total failure is keyed `LineItems`. Both use the existing validation error shape with `400`. No column type changes, no migration is needed for these maximums, and no existing row is updated. The maximums apply only to create and update requests, not to reading or acting on existing invoices.
+
+**Form.** `invoiceSchema` applies the same limits to the parsed numbers (`quantity` and `unitPrice` at most 2 decimals, `taxRatePercent` at most 4), counted without floating-point arithmetic such as `x * 100 % 1`. It also applies the same maximums: `quantity` and `unitPrice` errors appear on their fields, and a total above the maximum, computed with `calculateInvoiceTotals`, shows one error with the line items and totals. Either blocks submission.
 
 **Percentage and fraction.** Plain `percent / 100` can produce a value with more than 6 decimals, which the API would now reject. One shared helper converts in each direction: to the fraction, `Math.round(percent * 10000) / 1000000`; to the percentage, `Math.round(fraction * 1000000) / 10000`. The submitted `taxRate` and the totals preview (`calculateInvoiceTotals`) use the same converted value. The edit form's pre-fill uses the second conversion.
 
@@ -678,7 +680,7 @@ export type InvoiceFormValues = z.infer<typeof invoiceSchema>;
 const form = useForm<InvoiceFormValues>({ resolver: zodResolver(invoiceSchema) });
 ```
 
-The example is abbreviated. The real invoice schema also covers the tax rate and the decimal-place limits in "Input precision and totals".
+The example is abbreviated. The real invoice schema also covers the tax rate, the decimal-place limits and the maximum values in "Input precision and totals".
 
 ## Test plan
 
@@ -689,6 +691,7 @@ Pure domain/application logic, no database, no network:
 - Overdue detection (cutoff is 00:00 UTC on the current UTC date) — `Unpaid` or `PartiallyPaid`, not archived, due yesterday (including 23:59:59 UTC yesterday) → should flip; due today (at 00:00 UTC or any later time today, including a time earlier than the current instant) → should not; the same invoice due today → should flip once the current UTC date is the following day; archived → should not; already `Paid`/`Cancelled`/`Overdue` → never reprocessed
 - Totals calculation — `LineTotal = Quantity × UnitPrice`, `Subtotal` = sum of line totals, `TaxAmount = Subtotal × TaxRate`, `Total = Subtotal + TaxAmount`, each rounded to 2 decimals away from zero (including midpoint cases, and `Subtotal` summing the rounded line totals)
 - Input precision — create and update validators accept `quantity` and `unitPrice` with 2 decimals (and trailing zeros such as `1.500`) and reject 3; accept `taxRate` `0.07125` and `0.14975` and 6 decimals, and reject 7
+- Input maximums — create and update validators accept `quantity` 1,000,000, `unitPrice` 1,000,000,000 and a total of exactly 999,999,999,999.99, and reject the next value above each (`1000000.01`, `1000000000.01`, `1000000000000.00`); reject a total that exceeds the maximum only once tax is added, or only as the sum of several line items; very large values (including `decimal.MaxValue`) produce validation errors, not an exception
 - Invoice numbering format — `INV-0001` → `INV-0002` sequencing logic in isolation (concurrency-safety is covered at the integration level, below)
 - FluentValidation validators — e.g. `CreateInvoiceCommandValidator` rejects empty line items, negative quantity/price, missing `ClientId`
 - Command handlers — using EF Core's in-memory provider (fast, no real Postgres) rather than mocking `DbContext` directly: e.g. `MarkInvoicePaidCommandHandler` throws for an invoice not in `Unpaid`/`PartiallyPaid`/`Overdue`
@@ -765,6 +768,7 @@ Full HTTP pipeline, real database, real migrations:
 - Multi-tenancy isolation — Business A creates a client, an invoice, and (indirectly, via an overdue invoice) a notification; Business B's JWT requests each of the three → `404`, proving the BusinessId-scoping rule holds at the HTTP layer for all three resources, not just one
 - Client & Invoice CRUD — including the Draft-only edit lock, and that removing a Client (`Status → Removed`) or archiving an Invoice (`ArchivedAt`) each hides the record from the default list without deleting it
 - Input precision (real Postgres) — tax rates `0.07125` and `0.14975` read back unchanged; create, `GET` and a re-save with the same values return identical totals; too many decimals returns `400` and saves nothing; the migration leaves existing tax rates and totals unchanged
+- Input maximums (real Postgres) — on both create and update, a very large quantity, a very large unit price and an over-maximum total each return `400` with the expected error key, never `500`, and save nothing; an invoice with a total of exactly 999,999,999,999.99 saves and reads back unchanged
 - Invoice numbering concurrency — fire concurrent create-invoice requests for the same business, assert no duplicate numbers (proves the row-locking counter approach under contention)
 - Invoice write conflicts (real Postgres, since the in-memory provider has no `xmin`) — force each conflict deterministically by committing a competing change between the writer's read and its save, not by relying on timing:
   - each of update, send, mark-paid, record payment, void payment, cancel, and archive returns `409` with a `title`, and the competing change remains intact
@@ -831,6 +835,7 @@ A handful of the highest-value cases, not exhaustive coverage:
 - Invoice list status filter produces the right query params against a mocked API
 - A `409` from an invoice action or edit shows the returned message and refetches the invoice
 - Invoice form precision: 3 decimals in quantity or unit price, or 5 in the tax percentage, blocks submission; 7.125% and 14.975% are submitted as `0.07125` and `0.14975`, preview the server's totals, and pre-fill unchanged on edit
+- Invoice form maximums: a quantity, unit price or total including tax above its maximum shows an error and blocks submission; values exactly at the maximums submit
 - A `400` from record payment or mark paid keeps the dialog open, shows the message and refetches the invoice; the record dialog then shows and validates against the new balance
 - Edit form after a `409`: typed values stay and Save is disabled until a choice; "Reload current invoice" loads server values; "Keep my changes" keeps typed values and the next Save sends them; a non-`Draft` invoice shows the read-only notice with no choices
 

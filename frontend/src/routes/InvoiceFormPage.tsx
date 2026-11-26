@@ -34,6 +34,9 @@ const BASE_FIELD_MAP = {
   TaxRate: "taxRatePercent",
   Notes: "notes",
   PaymentDetails: "paymentDetails",
+  // Errors about the line items as a whole, e.g. the total maximum. `root` is where RHF keeps a
+  // field array's own error; `setError` accepts it although `Path` doesn't include it.
+  LineItems: "lineItems.root" as string as Path<InvoiceFormInput>,
 } as const;
 
 function buildFieldMap(lineItemCount: number): Record<string, Path<InvoiceFormInput>> {
@@ -411,6 +414,7 @@ export function InvoiceFormPage() {
         <InvoiceLineItemsEditor
           control={form.control}
           register={form.register}
+          trigger={form.trigger}
           errors={form.formState.errors}
         />
 

@@ -35,6 +35,8 @@ Eternity Invoicing is a multi-tenant web application that allows businesses to m
 
 Line item quantities, unit prices and the tax rate are limited to the precision the system stores, so that the totals computed from a request are the totals computed from the stored invoice. The tax rate is entered as a percentage in the UI and exchanged and stored as a fraction (7.125% is `0.07125`). See `architecture.md`'s "Input precision and totals".
 
+Quantities, unit prices and invoice totals also have maximum values, so that no amount can exceed what the system can calculate and store. Each maximum is inclusive. The invoice total is the total including tax, calculated from the request's line items and tax rate. Because quantities, unit prices and the tax rate cannot be negative, limiting the total also limits every line total, the subtotal and the tax amount.
+
 Decimal places are counted on the numeric value, so trailing zeros do not count (`1.500` has one decimal place).
 
 - The system shall accept a line item `quantity` and `unitPrice` with at most 2 decimal places.
@@ -48,8 +50,16 @@ Decimal places are counted on the numeric value, so trailing zeros do not count 
 - While the invoice form holds valid values, the system shall preview the same line totals, subtotal, tax amount and total that the server computes for those values.
 - When an invoice is saved again with unchanged line items and tax rate that were accepted under these rules, the system shall produce the same line totals, subtotal, tax amount and total as before.
 - When the system is upgraded to these rules, the system shall not change or recalculate any existing invoice or line item value.
+- The system shall accept a line item `quantity` of at most 1,000,000.
+- The system shall accept a line item `unitPrice` of at most 1,000,000,000.
+- The system shall accept an invoice whose total including tax is at most 999,999,999,999.99.
+- If a create or update request has a line item `quantity` or `unitPrice` above its maximum, then the system shall reject the request with `400` and a validation error naming that field, and shall save nothing.
+- If a create or update request has an invoice total above 999,999,999,999.99, then the system shall reject the request with `400` and a validation error naming the line items, and shall save nothing.
+- If a create or update request exceeds any of these maximums, however large the value, then the system shall not respond with `500`.
+- If a quantity or unit price in the invoice form is above its maximum, then the system shall show an error on that field and shall not submit the form.
+- If the invoice form's total including tax is above 999,999,999,999.99, then the system shall show an error stating that maximum and shall not submit the form.
 
-**Known limit:** an invoice saved before these rules may have totals computed from values with more precision than was stored. Its totals stay as they are, but saving such a `Draft` again recalculates them from the stored values and may change them.
+**Known limit:** an invoice saved before these rules may have totals computed from values with more precision than was stored. Its totals stay as they are, but saving such a `Draft` again recalculates them from the stored values and may change them. An invoice saved before the maximums existed may exceed them. It stays as it is, but saving such a `Draft` again is rejected until its values are within the maximums.
 
 ### Status workflow
 Statuses are `Draft`, `Unpaid`, `PartiallyPaid`, `Overdue`, `Paid` and `Cancelled`.

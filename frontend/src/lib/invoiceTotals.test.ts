@@ -20,6 +20,17 @@ describe("calculateInvoiceTotals", () => {
   });
 });
 
+describe("huge and tiny input", () => {
+  it.each([1e21, 1e308, Number.MAX_VALUE, 5e-324, -1e308, Infinity, NaN])(
+    "returns without throwing or producing NaN for %s",
+    (value) => {
+      const lines = Array.from({ length: 50 }, () => ({ quantity: value, unitPrice: value }));
+      const totals = calculateInvoiceTotals(lines, value);
+      expect([totals.subtotal, totals.taxAmount, totals.total].some(Number.isNaN)).toBe(false);
+    },
+  );
+});
+
 describe("input precision", () => {
   it("counts decimal places on the value, including exponent notation", () => {
     expect([1.5, 100, 0.29, 1.005, 1e-7, 1e21].map(decimalPlaces)).toEqual([1, 0, 2, 3, 7, 0]);

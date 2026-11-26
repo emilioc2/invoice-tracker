@@ -1,10 +1,12 @@
 import { PlusIcon, TrashIcon } from "lucide-react";
+import { useEffect } from "react";
 import {
   useFieldArray,
   useWatch,
   type Control,
   type FieldErrors,
   type UseFormRegister,
+  type UseFormTrigger,
 } from "react-hook-form";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -17,6 +19,7 @@ import type { InvoiceFormInput } from "@/schemas/invoiceSchema";
 interface InvoiceLineItemsEditorProps {
   control: Control<InvoiceFormInput>;
   register: UseFormRegister<InvoiceFormInput>;
+  trigger: UseFormTrigger<InvoiceFormInput>;
   errors: FieldErrors<InvoiceFormInput>;
 }
 
@@ -26,7 +29,12 @@ interface InvoiceLineItemsEditorProps {
  * `lib/invoiceTotals.ts`) so users see what they're about to submit, but the server always has
  * the final say.
  */
-export function InvoiceLineItemsEditor({ control, register, errors }: InvoiceLineItemsEditorProps) {
+export function InvoiceLineItemsEditor({
+  control,
+  register,
+  trigger,
+  errors,
+}: InvoiceLineItemsEditorProps) {
   const { fields, append, remove } = useFieldArray({ control, name: "lineItems" });
   const lineItems = useWatch({ control, name: "lineItems" });
   const taxRatePercent = useWatch({ control, name: "taxRatePercent" });
@@ -45,9 +53,20 @@ export function InvoiceLineItemsEditor({ control, register, errors }: InvoiceLin
     percentToFraction(Number(taxRatePercent) || 0),
   );
 
-  const lineItemsError = errors.lineItems;
-  const rootLineItemsMessage =
-    lineItemsError && "message" in lineItemsError ? lineItemsError.message : undefined;
+  // An error about the line items as a whole sits under `root` once the rows are registered.
+  const rootLineItemsMessage = errors.lineItems?.root?.message ?? errors.lineItems?.message;
+
+  // RHF revalidates only the field being edited, so while such an error is shown, re-check it
+  // when a value the total is built from changes. Deliberately not run when the error appears,
+  // which would clear a server error straight away.
+  const totalInputs = JSON.stringify([
+    taxRatePercent,
+    lineItems?.map((item) => [item?.quantity, item?.unitPrice]),
+  ]);
+  useEffect(() => {
+    if (rootLineItemsMessage) void trigger("lineItems");
+    // oxlint-disable-next-line react-hooks/exhaustive-deps
+  }, [totalInputs]);
 
   return (
     <div className="space-y-3">
@@ -65,10 +84,6 @@ export function InvoiceLineItemsEditor({ control, register, errors }: InvoiceLin
           Add line item
         </Button>
       </div>
-
-      {rootLineItemsMessage && (
-        <p className="text-sm text-destructive">{String(rootLineItemsMessage)}</p>
-      )}
 
       <div className="space-y-3 rounded-lg border border-border p-4">
         {fields.length === 0 ? (
@@ -148,7 +163,8 @@ export function InvoiceLineItemsEditor({ control, register, errors }: InvoiceLin
 
                 <div className="col-span-1 space-y-1 md:col-span-2">
                   {index === 0 && <Label>Line total</Label>}
-                  <p className="flex h-11 items-center text-sm md:h-8 md:leading-8">
+                  {/* `break-all`: an out-of-range amount can be hundreds of digits long. */}
+                  <p className="flex min-h-11 items-center break-all text-sm md:min-h-8">
                     {formatCurrency(rowTotals[index] ?? 0)}
                   </p>
                 </div>
@@ -173,20 +189,27 @@ export function InvoiceLineItemsEditor({ control, register, errors }: InvoiceLin
         )}
       </div>
 
-      <div className="flex flex-col items-end gap-1 text-sm">
-        <div className="flex w-48 justify-between">
+      <div className="flex flex-col items-end gap-1 text-sm break-all">
+        <div className="flex min-w-48 justify-between gap-4">
           <span className="text-muted-foreground">Subtotal</span>
           <span>{formatCurrency(subtotal)}</span>
         </div>
-        <div className="flex w-48 justify-between">
+        <div className="flex min-w-48 justify-between gap-4">
           <span className="text-muted-foreground">Tax</span>
           <span>{formatCurrency(taxAmount)}</span>
         </div>
-        <div className="flex w-48 justify-between font-medium">
+        <div className="flex min-w-48 justify-between gap-4 font-medium">
           <span>Total</span>
           <span>{formatCurrency(total)}</span>
         </div>
       </div>
+
+      {/* Below the totals, next to Save, since there is no input for RHF to focus. */}
+      {rootLineItemsMessage && (
+        <p role="alert" className="text-right text-sm text-destructive">
+          {rootLineItemsMessage}
+        </p>
+      )}
     </div>
   );
 }

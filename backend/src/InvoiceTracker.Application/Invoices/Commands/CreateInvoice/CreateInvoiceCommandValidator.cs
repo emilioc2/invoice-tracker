@@ -28,6 +28,8 @@ public class CreateInvoiceCommandValidator : AbstractValidator<CreateInvoiceComm
             .WithMessage("At least one line item is required.");
 
         RuleForEach(x => x.LineItems).SetValidator(new InvoiceLineItemRequestValidator());
+
+        this.InvoiceTotalRules(x => x.LineItems, x => x.TaxRate);
     }
 }
 
@@ -41,10 +43,12 @@ public class InvoiceLineItemRequestValidator : AbstractValidator<InvoiceLineItem
 
         RuleFor(x => x.Quantity)
             .GreaterThan(0m)
+            .LessThanOrEqualTo(RuleBuilderExtensions.MaxQuantity)
             .MaxDecimalPlaces(2);
 
         RuleFor(x => x.UnitPrice)
             .GreaterThanOrEqualTo(0m)
+            .LessThanOrEqualTo(RuleBuilderExtensions.MaxUnitPrice)
             .MaxDecimalPlaces(2);
     }
 }

@@ -24,7 +24,7 @@ These are authoritative. If this file conflicts with them, they win; update this
 - **Status changes** go through each entity's `TransitionTo` method; `Status` setters are private.
 - **Invoice workflow:** `Draft → Unpaid → Overdue`; part payment gives `PartiallyPaid` (`Overdue` takes priority and stays `Overdue`); full payment gives `Paid`; voiding a payment can move `Paid`/`PartiallyPaid` back to `Unpaid`, `PartiallyPaid` or `Overdue`; `Draft/Unpaid/Overdue → Cancelled` only with no live payments. `Cancelled` is terminal. Because `Paid → Unpaid` is legal, handlers such as Send must check the starting status explicitly.
 - **Overdue:** `Unpaid` or `PartiallyPaid`, only once the due date has fully passed (`DueDate` before today 00:00 UTC).
-- **Payments:** a `Payment` ledger, never deleted; `Invoice.AmountPaid` is updated in the same transaction. Any member records payments (idempotency key required); only the Owner voids, with a reason. Archived invoices are frozen. Totals are rounded to 2 dp at each step. Quantity and unit price allow 2 decimals, the tax percentage 4. Known issues: line item order is not preserved; an archived Draft can still be edited through the API.
+- **Payments:** a `Payment` ledger, never deleted; `Invoice.AmountPaid` is updated in the same transaction. Any member records payments (idempotency key required); only the Owner voids, with a reason. Archived invoices are frozen. Totals are rounded to 2 dp at each step. Quantity and unit price allow 2 decimals, the tax percentage 4; maximums are quantity 1,000,000, unit price 1,000,000,000, total 999,999,999,999.99.
 - **Edit lock:** invoices are editable only while `Draft`. `IssueDate` is set when sent and never edited.
 - **Soft delete:** never hard-delete. Invoices use `ArchivedAt`; clients use `Status = Removed`.
 - **Users:** the Owner (shown as "Admin" in the UI) can deactivate and reactivate Staff memberships, never their own. One Owner per business.
@@ -77,6 +77,15 @@ Next, in order (numbers match the full plan):
 7. **Token storage** (last): short-lived access token in memory, rotating refresh token in an HttpOnly cookie, assuming a custom domain. Must work locally on `localhost`. **May be merged and pushed but must not be deployed until the domain exists:** first disable Vercel auto-deploy and pin the server to an earlier image tag.
 
 Full analysis: `~/.claude/plans/theres-a-couple-of-majestic-wave-of-36251b9e-90cf-4c9b-9150-3f53bb5218ca.md` (local to the owner's machine).
+
+## Open bugs (not yet scheduled)
+
+- `"lineItems": [null]` on invoice create/update returns 500.
+- Line item order is not preserved.
+- An archived Draft can still be edited through the API.
+- An invoice can be created for a Removed client through the API.
+- A huge `pageNumber` on the invoice list returns 500.
+- Some buttons and filters are under 44px on mobile; the invoice number wraps at 375px.
 
 ## Out of scope
 

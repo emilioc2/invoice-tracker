@@ -1,12 +1,18 @@
 import { z } from "zod";
-import { decimalPlaces } from "@/lib/invoiceTotals";
+import { calculateInvoiceTotals, decimalPlaces } from "@/lib/invoiceTotals";
+import { percentToFraction } from "@/lib/taxRate";
 
 // Mirrors `CreateInvoiceCommandValidator`/`UpdateInvoiceCommandValidator` (identical rules for
 // both, see InvoiceLineItemRequestValidator too): ClientId required; DueDate required; TaxRate in
 // [0, 1] inclusive (a fraction, e.g. 0.08 for 8% — NOT a percentage); Notes optional max 2000;
 // LineItems non-empty, each with Description required max 500, Quantity strictly > 0, UnitPrice
 // >= 0 (zero-price line items are valid, e.g. goodwill/comped items). Quantity and UnitPrice allow
-// at most 2 decimal places, TaxRate at most 6 (4 as the percentage entered here).
+// at most 2 decimal places, TaxRate at most 6 (4 as the percentage entered here). Quantity,
+// UnitPrice and the total including tax also have inclusive maximums.
+const MAX_QUANTITY = 1_000_000;
+const MAX_UNIT_PRICE = 1_000_000_000;
+const MAX_TOTAL = 999_999_999_999.99;
+
 export const invoiceLineItemSchema = z.object({
   description: z
     .string()
@@ -15,10 +21,12 @@ export const invoiceLineItemSchema = z.object({
   quantity: z.coerce
     .number({ message: "Quantity is required." })
     .gt(0, "Quantity must be greater than 0.")
+    .max(MAX_QUANTITY, "Quantity can be at most 1,000,000.")
     .refine((value) => decimalPlaces(value) <= 2, "Quantity can have at most 2 decimal places."),
   unitPrice: z.coerce
     .number({ message: "Unit price is required." })
     .nonnegative("Unit price can't be negative.")
+    .max(MAX_UNIT_PRICE, "Unit price can be at most 1,000,000,000.")
     .refine((value) => decimalPlaces(value) <= 2, "Unit price can have at most 2 decimal places."),
 });
 export type InvoiceLineItemFormValues = z.infer<typeof invoiceLineItemSchema>;
@@ -40,6 +48,25 @@ export const invoiceSchema = z.object({
   lineItems: z
     .array(invoiceLineItemSchema)
     .min(1, "At least one line item is required."),
+}).superRefine(({ lineItems, taxRatePercent }, context) => {
+  // As on the server, the total is only checked once every value it is built from is in range.
+  const inRange =
+    taxRatePercent >= 0 &&
+    taxRatePercent <= 100 &&
+    lineItems.every(
+      (item) =>
+        item.quantity > 0 &&
+        item.quantity <= MAX_QUANTITY &&
+        item.unitPrice >= 0 &&
+        item.unitPrice <= MAX_UNIT_PRICE,
+    );
+  if (inRange && calculateInvoiceTotals(lineItems, percentToFraction(taxRatePercent)).total > MAX_TOTAL) {
+    context.addIssue({
+      code: "custom",
+      path: ["lineItems"],
+      message: "Invoice total can be at most 999,999,999,999.99.",
+    });
+  }
 });
 export type InvoiceFormValues = z.infer<typeof invoiceSchema>;
 // The numeric fields use `z.coerce`, so the *input* shape RHF registers against (raw strings

@@ -1,5 +1,6 @@
 using System.Linq.Expressions;
 using FluentValidation;
+using InvoiceTracker.Application.Invoices.Common;
 
 namespace InvoiceTracker.Application.Common.Validation;
 
@@ -11,6 +12,11 @@ namespace InvoiceTracker.Application.Common.Validation;
 /// </summary>
 public static class RuleBuilderExtensions
 {
+    // Inclusive maximums, per architecture.md's "Maximum values".
+    public const decimal MaxQuantity = 1_000_000m;
+    public const decimal MaxUnitPrice = 1_000_000_000m;
+    public const decimal MaxInvoiceTotal = 999_999_999_999.99m;
+
     /// <summary>
     /// Password-strength rules shared by <c>RegisterCommandValidator</c> and
     /// <c>ResetPasswordCommandValidator</c>: at least 8 characters, with at least one
@@ -63,6 +69,34 @@ public static class RuleBuilderExtensions
         return ruleBuilder
             .InclusiveBetween(0m, 1m)
             .MaxDecimalPlaces(6);
+    }
+
+    /// <summary>
+    /// Invoice total maximum shared by <c>CreateInvoiceCommandValidator</c> and
+    /// <c>UpdateInvoiceCommandValidator</c>, computed with <see cref="InvoiceTotalsCalculator"/> so
+    /// it equals the value that would be stored. Runs only when every line item and the tax rate are
+    /// within their own ranges: multiplying unbounded values could throw
+    /// <see cref="OverflowException"/>.
+    /// </summary>
+    public static void InvoiceTotalRules<T>(
+        this AbstractValidator<T> validator,
+        Expression<Func<T, List<InvoiceLineItemRequest>>> lineItemsSelector,
+        Func<T, decimal> taxRateSelector)
+    {
+        var lineItemsOf = lineItemsSelector.Compile();
+
+        validator.RuleFor(lineItemsSelector)
+            .Must((request, lineItems) => InvoiceTotalsCalculator.Calculate(
+                InvoiceTotalsCalculator.BuildLineItems(lineItems), taxRateSelector(request)).Total <= MaxInvoiceTotal)
+            .WithMessage("The invoice total including tax must not exceed 999,999,999,999.99.")
+            .When(request =>
+                taxRateSelector(request) is >= 0m and <= 1m
+                && lineItemsOf(request) is { } lineItems
+                && lineItems.All(li => li is
+                {
+                    Quantity: > 0m and <= MaxQuantity,
+                    UnitPrice: >= 0m and <= MaxUnitPrice
+                }));
     }
 
     /// <summary>
