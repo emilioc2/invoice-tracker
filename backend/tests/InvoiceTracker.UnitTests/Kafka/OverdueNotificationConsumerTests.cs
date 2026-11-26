@@ -27,7 +27,7 @@ namespace InvoiceTracker.UnitTests.Kafka;
 ///    second Sent row for the same SourceEventId).
 ///
 /// The send cases seed the event's invoice as Overdue; further cases cover the invoice status check
-/// (a reminder is never sent for an invoice that is no longer owed).
+/// (a reminder is never sent for an invoice that is no longer owed: not Overdue, or archived).
 ///
 /// Exercised against a mocked <see cref="IEmailSender"/> (no real Resend/HTTP call) and EF
 /// Core's in-memory provider (no real Kafka broker, no real Postgres) via the private
@@ -92,11 +92,13 @@ public class OverdueNotificationConsumerTests
         InvoiceStatus status,
         Guid? invoiceId = null,
         Guid? businessId = null,
-        string? paymentDetails = null)
+        string? paymentDetails = null,
+        DateTime? archivedAt = null)
     {
         var invoice = InvoiceSeeding.MakeInvoice(businessId ?? @event.BusinessId, @event.ClientId, status);
         invoice.Id = invoiceId ?? @event.InvoiceId;
         invoice.PaymentDetails = paymentDetails;
+        invoice.ArchivedAt = archivedAt;
 
         using var scope = scopeFactory.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<TestApplicationDbContext>();
@@ -431,6 +433,66 @@ public class OverdueNotificationConsumerTests
 
         var @event = MakeEvent(Guid.NewGuid());
         await SeedInvoiceAsync(scopeFactory, @event, invoiceStatus);
+        await SeedNotificationAsync(scopeFactory, @event, notificationStatus);
+
+        var processedSuccessfully = await ProcessMessageAsyncWithResult(
+            CreateConsumer(scopeFactory), JsonSerializer.Serialize(@event, JsonOptions));
+
+        await pdfService.DidNotReceive().GenerateAsync(Arg.Any<Guid>(), Arg.Any<Guid>(), Arg.Any<CancellationToken>());
+        await emailSender.DidNotReceive().SendAsync(
+            Arg.Any<string>(), Arg.Any<string>(), Arg.Any<string>(), Arg.Any<IReadOnlyList<EmailAttachment>>(), Arg.Any<CancellationToken>());
+        processedSuccessfully.Should().BeTrue();
+
+        using var scope = scopeFactory.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<IApplicationDbContext>();
+        var notification = await db.Notifications.SingleAsync(n => n.SourceEventId == @event.EventId);
+        notification.Status.Should().Be(NotificationStatus.Failed);
+        notification.SentAt.Should().BeNull();
+    }
+
+    [Fact]
+    public async Task ArchivedOverdueInvoice_NoExistingNotification_SendsNothing_CreatesNoRow_AndCommits()
+    {
+        var emailSender = Substitute.For<IEmailSender>();
+        var pdfService = MakeWorkingPdfService();
+        var scopeFactory = ScopeFactoryHelper.BuildScopeFactory(services =>
+        {
+            services.AddSingleton(emailSender);
+            services.AddSingleton(pdfService);
+        });
+
+        var @event = MakeEvent(Guid.NewGuid());
+        await SeedInvoiceAsync(scopeFactory, @event, InvoiceStatus.Overdue, archivedAt: DateTime.UtcNow);
+
+        var processedSuccessfully = await ProcessMessageAsyncWithResult(
+            CreateConsumer(scopeFactory), JsonSerializer.Serialize(@event, JsonOptions));
+
+        await pdfService.DidNotReceive().GenerateAsync(Arg.Any<Guid>(), Arg.Any<Guid>(), Arg.Any<CancellationToken>());
+        await emailSender.DidNotReceive().SendAsync(
+            Arg.Any<string>(), Arg.Any<string>(), Arg.Any<string>(), Arg.Any<IReadOnlyList<EmailAttachment>>(), Arg.Any<CancellationToken>());
+        processedSuccessfully.Should().BeTrue();
+
+        using var scope = scopeFactory.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<IApplicationDbContext>();
+        (await db.Notifications.AnyAsync()).Should().BeFalse();
+    }
+
+    [Theory]
+    [InlineData(NotificationStatus.Pending)]
+    [InlineData(NotificationStatus.Failed)]
+    public async Task ArchivedOverdueInvoice_ExistingUnsentNotification_EndsFailed_SendsNothing_AndCommits(
+        NotificationStatus notificationStatus)
+    {
+        var emailSender = Substitute.For<IEmailSender>();
+        var pdfService = MakeWorkingPdfService();
+        var scopeFactory = ScopeFactoryHelper.BuildScopeFactory(services =>
+        {
+            services.AddSingleton(emailSender);
+            services.AddSingleton(pdfService);
+        });
+
+        var @event = MakeEvent(Guid.NewGuid());
+        await SeedInvoiceAsync(scopeFactory, @event, InvoiceStatus.Overdue, archivedAt: DateTime.UtcNow);
         await SeedNotificationAsync(scopeFactory, @event, notificationStatus);
 
         var processedSuccessfully = await ProcessMessageAsyncWithResult(

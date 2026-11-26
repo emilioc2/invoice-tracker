@@ -86,13 +86,13 @@ Because email delivery isn't guaranteed, a business can **resend** the same invo
 
 **Overdue reminder email content:** the automatic, Kafka-driven overdue reminder (`NotificationType = OverdueReminder`) is structured the same way as the Send/Resend invoice email above — a greeting, the invoice's amount due and due date, and a closing line — with the invoice PDF attached, instead of a single bare status sentence with no attachment. The wording differs because the framing differs (a reminder that payment is late, not "here's a copy of your invoice"), but a client reading either email should recognize them as the same kind of correspondence from the same business. For the same reason, when the invoice's `PaymentDetails` is set, the overdue reminder's body also includes the payment-details line, not just the attached PDF — treating the body text inconsistently with the Send/Resend email (payment details in the PDF but silently missing from the reminder's own text) would undercut the "same kind of correspondence" goal this section already states; when `PaymentDetails` is null/empty, the line is omitted here too, same as Send/Resend. The Kafka event itself stays lightweight (invoice/client summary fields only, no line items) — the consumer sources the PDF and the full invoice detail itself from the database, the same way the Send/Resend handlers do. See `architecture.md`'s `OverdueNotificationConsumer` section for the exact sequence and template.
 
-**No reminder for an invoice that is no longer owed:** an invoice can change status (e.g. to `Cancelled` or `Paid`) after its overdue event is queued and before the consumer processes it.
+**No reminder for an invoice that is no longer owed:** an invoice can change status (e.g. to `Cancelled` or `Paid`) or be archived after its overdue event is queued and before the consumer processes it. An invoice is **no longer owed** when its status is not `Overdue` or it is archived (`ArchivedAt` is set): an archived invoice is treated as closed, even if its status is still `Overdue`. This rule applies to the automatic overdue reminder only, not to manual Resend.
 
-- When the consumer processes an overdue event that has no `Sent` `Notification`, the system shall look up the invoice's current status, scoped by the event's `invoiceId` and `businessId`.
-- If the invoice is found and its status is not `Overdue`, then the system shall not generate the invoice PDF and shall not send the reminder email.
-- If the invoice is found, its status is not `Overdue`, and no `Notification` row exists for the event, then the system shall not create one.
-- If the invoice is found, its status is not `Overdue`, and a `Pending` or `Failed` `Notification` row exists for the event, then the system shall leave or set that row as `Failed`.
-- If the invoice is found and its status is not `Overdue`, then the system shall treat the event as handled and commit its Kafka offset.
+- When the consumer processes an overdue event that has no `Sent` `Notification`, the system shall look up the invoice's current status and `ArchivedAt`, scoped by the event's `invoiceId` and `businessId`.
+- If the invoice is found and is no longer owed, then the system shall not generate the invoice PDF and shall not send the reminder email.
+- If the invoice is found, is no longer owed, and no `Notification` row exists for the event, then the system shall not create one.
+- If the invoice is found, is no longer owed, and a `Pending` or `Failed` `Notification` row exists for the event, then the system shall leave or set that row as `Failed`.
+- If the invoice is found and is no longer owed, then the system shall treat the event as handled and commit its Kafka offset.
 - If the invoice cannot be found, then the system shall record the event's `Notification` row as `Failed`.
 
 ## In scope
